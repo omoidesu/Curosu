@@ -58,6 +58,7 @@ pub const MSG_SETTINGS_CHANGED: u32 = WM_APP + 4;
 const FRAME_MS: u32 = 8;
 const INPUT_DESKTOP_CHECK_INTERVAL_S: f64 = 0.25;
 const FULLSCREEN_CHECK_INTERVAL_S: f64 = 0.25;
+const CURSOR_CHECK_INTERVAL_S: f64 = 0.10;
 const TASKBAR_PREVIEW_TRANSITION_S: f64 = 1.0;
 
 struct Overlay {
@@ -74,12 +75,14 @@ struct Overlay {
     hover: TapPlayer,
 
     cursor_enabled: bool,
+    session_ending: bool,
     suspended_for_secure_desktop: bool,
     suspended_for_fullscreen: bool,
     suspended_for_taskbar_preview: bool,
     recent_taskbar_hover: Option<(u32, f64)>,
     last_input_desktop_check_s: f64,
     last_fullscreen_check_s: f64,
+    last_cursor_check_s: f64,
     force_topmost: bool,
     dpi_scale: f64,
     dpi_monitor: HMONITOR,
@@ -166,10 +169,11 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             }
             WM_QUERYENDSESSION => {
                 // 关机/注销确认框可能在本进程仍存活时出现；必须立刻还原系统光标。
-                system_cursor::restore_force();
                 if let Some(o) = overlay_ptr() {
+                    (*o).session_ending = true;
                     ShowWindow((*o).hwnd, SW_HIDE);
                 }
+                system_cursor::restore_force();
                 return 1;
             }
             WM_ENDSESSION => {
@@ -178,6 +182,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                     PostQuitMessage(0);
                 } else if let Some(o) = overlay_ptr() {
                     // 用户取消了关机/注销：若覆盖层本应继续工作，重新隐藏系统光标。
+                    (*o).session_ending = false;
                     if (*o).cursor_enabled
                         && !(*o).suspended_for_secure_desktop
                         && !(*o).suspended_for_fullscreen
@@ -187,6 +192,8 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                             (*o).force_topmost = true;
                             (*o).frame_ready = false;
                             ShowWindow((*o).hwnd, SW_SHOWNOACTIVATE);
+                        } else {
+                            (*o).cursor_enabled = false;
                         }
                     }
                 }
@@ -282,13 +289,15 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
             settings,
             tap,
             hover,
-            cursor_enabled: true,
+            cursor_enabled: false,
+            session_ending: false,
             suspended_for_secure_desktop: false,
             suspended_for_fullscreen: false,
             suspended_for_taskbar_preview: false,
             recent_taskbar_hover: None,
             last_input_desktop_check_s: f64::NEG_INFINITY,
             last_fullscreen_check_s: f64::NEG_INFINITY,
+            last_cursor_check_s: f64::NEG_INFINITY,
             force_topmost: true,
             dpi_scale: 1.0,
             dpi_monitor: std::ptr::null_mut(),
@@ -318,7 +327,8 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
         crate::tray::add(hwnd);
 
         // 安装系统光标替换 + 鼠标钩子（钩子失败时帧循环自动回退轮询）
-        if system_cursor::install() {
+        overlay.cursor_enabled = system_cursor::install();
+        if overlay.cursor_enabled {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             overlay.mouse_hook_active = hook::install();
             hook::init_position();
@@ -353,26 +363,31 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
 
 impl Overlay {
     fn frame(&mut self) {
-        if !self.cursor_enabled {
+        if !self.cursor_enabled || self.session_ending {
             return;
         }
         let now = now_seconds();
         self.update_secure_desktop_state(now);
-        if self.suspended_for_secure_desktop {
+        if !self.cursor_enabled || self.suspended_for_secure_desktop {
             self.hundred_turns.cancel_tracking();
             return;
         }
         self.update_fullscreen_state(now);
-        if self.suspended_for_fullscreen {
+        if !self.cursor_enabled || self.suspended_for_fullscreen {
             self.hundred_turns.cancel_tracking();
             return;
         }
         // 即使钩子失效或覆盖层暂停，也要用当前位置判断是否离开预览。
         hook::poll_position();
         self.update_taskbar_preview_state(now);
-        if self.suspended_for_taskbar_preview {
+        if !self.cursor_enabled || self.suspended_for_taskbar_preview {
             self.hundred_turns.cancel_tracking();
             return;
+        }
+        // 外部还原光标方案未必会广播消息。仅在动画覆盖层工作时检查。
+        if now - self.last_cursor_check_s >= CURSOR_CHECK_INTERVAL_S {
+            self.last_cursor_check_s = now;
+            system_cursor::repair_hidden(self.last_cursor_handle);
         }
         let mut dt = now - self.last_frame_time;
         self.last_frame_time = now;
