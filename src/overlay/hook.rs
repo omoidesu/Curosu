@@ -108,13 +108,7 @@ pub fn uninstall() {
 
 /// 用当前真实光标位置初始化坐标（避免首个鼠标事件前停留在 0,0）。
 pub fn init_position() {
-    unsafe {
-        let mut pt: windows_sys::Win32::Foundation::POINT = std::mem::zeroed();
-        if GetCursorPos(&mut pt) != 0 {
-            CURSOR_X.store(pt.x, Ordering::Relaxed);
-            CURSOR_Y.store(pt.y, Ordering::Relaxed);
-        }
-    }
+    poll_position();
 }
 
 /// 读取并消费一次按下边沿。
@@ -140,11 +134,15 @@ pub fn event_count() -> u64 {
 /// （WH_MOUSE_LL 回调超时会被系统静默摘除，导致覆盖层冻结、
 /// 而系统光标已是空白 → 表现为"光标消失"）。钩子仅负责点击边沿。
 pub fn poll_position() {
-    let mut pt: windows_sys::Win32::Foundation::POINT = unsafe { std::mem::zeroed() };
-    if unsafe { GetCursorPos(&mut pt) } != 0 {
-        CURSOR_X.store(pt.x, Ordering::Relaxed);
-        CURSOR_Y.store(pt.y, Ordering::Relaxed);
+    if let Some((x, y)) = system_cursor_pos() {
+        CURSOR_X.store(x, Ordering::Relaxed);
+        CURSOR_Y.store(y, Ordering::Relaxed);
     }
+}
+
+pub(super) fn system_cursor_pos() -> Option<(i32, i32)> {
+    let mut pt: windows_sys::Win32::Foundation::POINT = unsafe { std::mem::zeroed() };
+    (unsafe { GetCursorPos(&mut pt) } != 0).then_some((pt.x, pt.y))
 }
 
 #[cfg(test)]

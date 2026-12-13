@@ -4,6 +4,7 @@
 mod achievement;
 mod achievement_popup;
 pub mod anim;
+mod follow_timer;
 pub mod hook;
 mod locator;
 pub mod render;
@@ -16,8 +17,11 @@ use crate::system_cursor;
 use achievement::Achievements;
 pub(crate) use achievement::{Medal, Medals};
 use anim::{CursorAnim, CursorGeometry};
+use follow_timer::FollowTimer;
 use render::{decode_png, Compositor, CursorTextures};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
@@ -42,9 +46,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     IsWindowVisible, KillTimer, LoadIconW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos,
     ShowWindow, TranslateMessage, WindowFromPoint, CS_HREDRAW, CS_VREDRAW, CURSORINFO, GA_ROOT,
-    GWL_STYLE, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    GWL_STYLE, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
     WM_APP, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
-    WM_LBUTTONUP, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WM_LBUTTONUP, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -61,16 +66,25 @@ pub const MSG_REPLAY_MEDAL: u32 = WM_APP + 5;
 pub const MSG_FLING_MEDAL: u32 = WM_APP + 6;
 pub const MSG_WYSI: u32 = WM_APP + 7;
 pub const MSG_SHELF_AWARD: u32 = WM_APP + 9;
+const MSG_FOLLOW_CURSOR: u32 = WM_APP + 10;
 
-const FRAME_MS: u32 = 8;
+const FRAME_TIMER: usize = 1;
+const FRAME_MS: u32 = 10;
 const USAGE_TIMER: usize = 2;
 const INPUT_DESKTOP_CHECK_INTERVAL_S: f64 = 0.25;
 const FOREGROUND_CHECK_INTERVAL_S: f64 = 0.25;
 const CURSOR_CHECK_INTERVAL_S: f64 = 0.10;
 const TASKBAR_PREVIEW_TRANSITION_S: f64 = 1.0;
 
+#[derive(Clone, Copy)]
+struct CursorPlacement {
+    position: (i32, i32),
+    margin: i32,
+}
+
 struct Overlay {
     hwnd: HWND,
+    follow_timer: Option<FollowTimer>,
     compositor: Compositor,
     textures: CursorTextures,
     geom: CursorGeometry,
@@ -105,7 +119,7 @@ struct Overlay {
     was_resize_prompt: bool,
     last_hover_sound_s: f64,
     last_frame_time: f64,
-    last_window: (i32, i32, i32, i32),
+    placement: Option<CursorPlacement>,
     last_foreground: HWND,
     last_z_order_refresh_s: f64,
     frame_ready: bool,
@@ -116,6 +130,7 @@ struct Overlay {
 }
 
 static OVERLAY: Mutex<Option<usize>> = Mutex::new(None);
+static DPI_CHANGED: AtomicBool = AtomicBool::new(false);
 
 extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
@@ -127,24 +142,24 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 crate::usage::save();
                 return 0;
             }
-            WM_TIMER => {
+            WM_TIMER if wparam == FRAME_TIMER => {
                 if let Some(o) = overlay_ptr() {
-                    (*o).frame();
+                    (*o).on_frame_timer();
                 }
                 return 0;
             }
-            WM_PAINT => {
+            MSG_FOLLOW_CURSOR => {
                 if let Some(o) = overlay_ptr() {
-                    (*o).frame();
+                    (*o).follow_cursor();
+                    if let Some(timer) = &(*o).follow_timer {
+                        timer.clear_pending();
+                    }
                 }
                 return 0;
             }
             WM_DPICHANGED => {
-                // DPI 每帧按光标所在显示器求值（update_dpi），不依赖此事件
-                // （分层 + NOACTIVATE 窗口该事件触发不可靠）。
-                if let Some(o) = overlay_ptr() {
-                    (*o).force_topmost = true;
-                }
+                // 移动分层窗口也可能同步触发此消息，留到下一帧更新覆盖层状态。
+                DPI_CHANGED.store(true, Ordering::Relaxed);
                 return 0;
             }
             WM_DISPLAYCHANGE => {
@@ -156,7 +171,14 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             }
             WM_TRAY => {
                 if let Some(o) = overlay_ptr() {
-                    (*o).handle_tray(lparam as u32);
+                    let event = lparam as u32;
+                    if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+                        // 托盘菜单会运行自己的消息循环，不持有 Overlay 借用。
+                        let enabled = (*o).cursor_enabled;
+                        crate::tray::show_menu(hwnd, enabled);
+                    } else if event == WM_LBUTTONUP {
+                        (*o).open_settings();
+                    }
                 }
                 return 0;
             }
@@ -215,6 +237,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 // 关机/注销确认框可能在本进程仍存活时出现；必须立刻还原系统光标。
                 if let Some(o) = overlay_ptr() {
                     (*o).session_ending = true;
+                    (*o).sync_follow_timer();
                     (*o).pause_gestures();
                     ShowWindow((*o).hwnd, SW_HIDE);
                 }
@@ -259,11 +282,6 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
         // 本线程所有坐标（GetCursorPos/SetWindowPos/钩子 pt）与 DPI 均按
         // 物理像素处理，避免定位与渲染比例不一致导致的右下偏移。
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-
-        // 提高系统计时器精度到 1ms：SetTimer(8ms) 默认受 15.6ms 计时器周期
-        // 限制（实际 ~64fps），会拖累弹性回弹快扫段的渲染帧数。与原版
-        // WPF 渲染时钟（vsync 60~144Hz）拉齐后转圈动画更流畅。
-        timeBeginPeriod(1);
 
         let hinst = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
         let class_name: Vec<u16> = "CurosuOverlay\0".encode_utf16().collect();
@@ -324,6 +342,7 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
 
         let mut overlay = Box::new(Overlay {
             hwnd,
+            follow_timer: FollowTimer::start(hwnd, MSG_FOLLOW_CURSOR),
             compositor,
             textures,
             geom,
@@ -356,8 +375,8 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
             was_hover_candidate: false,
             was_resize_prompt: false,
             last_hover_sound_s: f64::NEG_INFINITY,
-            last_frame_time: 0.0,
-            last_window: (i32::MIN, i32::MIN, 0, 0),
+            last_frame_time: f64::NEG_INFINITY,
+            placement: None,
             last_foreground: std::ptr::null_mut(),
             last_z_order_refresh_s: f64::NEG_INFINITY,
             frame_ready: false,
@@ -366,6 +385,17 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
             hook_alive_s: f64::NEG_INFINITY,
             health_pos: (i32::MIN, i32::MIN),
         });
+
+        // 窗口定时器维护动画、手势及原有的位置更新回退。
+        let timer_resolution_requested = timeBeginPeriod(1) == 0;
+        if SetTimer(hwnd, FRAME_TIMER, FRAME_MS, None) == 0 {
+            log("overlay: frame timer failed");
+            if timer_resolution_requested {
+                timeEndPeriod(1);
+            }
+            return;
+        }
+        SetTimer(hwnd, USAGE_TIMER, 60_000, None);
 
         // 共享指针给 WndProc（存为 usize 以满足 Send）
         *OVERLAY.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -376,9 +406,6 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
 
         // 启动和从托盘重新启用都先检查前台应用。
         overlay.toggle_enabled(true);
-        SetTimer(hwnd, 1, FRAME_MS, None);
-        SetTimer(hwnd, USAGE_TIMER, 60_000, None);
-        overlay.force_topmost = true;
 
         // 首次启动自动打开设置
         if !crate::settings::exists() {
@@ -392,9 +419,12 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
         }
 
         // 清理
-        KillTimer(hwnd, 1);
+        drop(overlay.follow_timer.take());
+        KillTimer(hwnd, FRAME_TIMER);
         KillTimer(hwnd, USAGE_TIMER);
-        timeEndPeriod(1);
+        if timer_resolution_requested {
+            timeEndPeriod(1);
+        }
         crate::settings_ui::quit(); // 通知设置线程退出
         hook::uninstall();
         system_cursor::restore_force();
@@ -413,12 +443,30 @@ impl Overlay {
         self.locator.reset();
     }
 
-    fn frame(&mut self) {
+    fn cursor_visible(&self) -> bool {
+        self.cursor_enabled
+            && !self.session_ending
+            && !self.suspended_for_secure_desktop
+            && !self.suspended_for_foreground
+            && !self.suspended_for_taskbar_preview
+    }
+
+    fn sync_follow_timer(&self) {
+        if let Some(timer) = &self.follow_timer {
+            timer.set_active(self.cursor_visible() && self.placement.is_some());
+        }
+    }
+
+    fn on_frame_timer(&mut self) {
+        self.frame();
+        self.sync_follow_timer();
         // 时长只取决于进程运行时间。光标暂停或游戏全屏期间也及时记账，避免切回后补播。
-        let notify = self.cursor_enabled && !self.session_ending && !self.foreground_fullscreen
-            && !self.suspended_for_secure_desktop && !self.suspended_for_foreground
-            && !self.suspended_for_taskbar_preview;
-        self.achievements.check_runtime(crate::usage::total(), notify.then(hook::cursor_pos));
+        let notify = self.cursor_visible() && !self.foreground_fullscreen;
+        self.achievements
+            .check_runtime(crate::usage::total(), notify.then(hook::cursor_pos));
+    }
+
+    fn frame(&mut self) {
         if !self.cursor_enabled || self.session_ending {
             return;
         }
@@ -450,6 +498,7 @@ impl Overlay {
         if dt <= 0.0 || dt > 0.1 {
             dt = 1.0 / 60.0;
         }
+        self.force_topmost |= DPI_CHANGED.swap(false, Ordering::Relaxed);
         unsafe {
             // 开始菜单、任务栏预览和部分全屏窗口会重新整理 Z 序。
             // 定期补一次 TOPMOST，解决光标停住时自绘层被遮住的问题。
@@ -481,6 +530,7 @@ impl Overlay {
             self.dpi_scale,
             now,
         );
+        self.render_frame(locating || self.anim.visual_changed_from(&previous_anim), now);
         self.locator.present(
             self.hwnd,
             (cx, cy),
@@ -488,7 +538,6 @@ impl Overlay {
             self.dpi_scale,
             now,
         );
-        self.render_frame(locating || self.anim.visual_changed_from(&previous_anim), now);
         // 定位效果结束后再展示奖章，避免遮住用户正在寻找的光标。
         let visible = self.locator.is_showing();
         let rapid_shake = visible && self.locator.rapid_shake_completed();
@@ -933,17 +982,59 @@ impl Overlay {
         (((x_dip - vleft as f64) / vwidth as f64) * 2.0 - 1.0).clamp(-0.6, 0.6)
     }
 
+    fn follow_cursor(&mut self) {
+        if !self.cursor_visible() || self.placement.is_none() {
+            return;
+        }
+        if let Some(cursor) = hook::system_cursor_pos() {
+            self.move_cursor_window(cursor, None);
+        }
+    }
+
+    fn move_cursor_window(&mut self, cursor: (i32, i32), topmost_at: Option<f64>) {
+        let Some(placement) = &mut self.placement else {
+            return;
+        };
+        let position = (cursor.0 - placement.margin, cursor.1 - placement.margin);
+        let moved = position != placement.position;
+        if moved || topmost_at.is_some() {
+            let mut flags = SWP_NOACTIVATE | SWP_NOSIZE;
+            if topmost_at.is_some() {
+                flags |= SWP_SHOWWINDOW;
+            } else {
+                flags |= SWP_NOZORDER;
+            }
+            if !moved {
+                flags |= SWP_NOMOVE;
+            }
+            let ok = unsafe {
+                SetWindowPos(self.hwnd, HWND_TOPMOST, position.0, position.1, 0, 0, flags)
+            };
+            if ok == 0 {
+                return;
+            }
+            placement.position = position;
+            if let Some(now) = topmost_at {
+                self.last_z_order_refresh_s = now;
+                self.force_topmost = false;
+            }
+        }
+        if let Some(timer) = &self.follow_timer {
+            timer.acknowledge_position(cursor);
+        }
+    }
+
     fn render_frame(&mut self, visual_changed: bool, now: f64) {
         let geom = self.locator.geometry(self.geom);
         let ps = geom.window_size * self.dpi_scale;
-        let win_w = ps.ceil() as u32;
-        let win_h = ps.ceil() as u32;
-        let mut redraw = visual_changed;
-        if self.compositor.w != win_w || self.compositor.h != win_h {
-            if let Some(c) = Compositor::new(win_w, win_h) {
-                self.compositor = c;
-                redraw = true;
-            }
+        let size = ps.ceil() as u32;
+        let size_changed = self.compositor.w != size || self.compositor.h != size;
+        if size_changed {
+            let Some(compositor) = Compositor::new(size, size) else {
+                self.follow_cursor();
+                return;
+            };
+            self.compositor = compositor;
         }
         let pgeom = CursorGeometry {
             cursor_width: geom.cursor_width * self.dpi_scale,
@@ -951,38 +1042,30 @@ impl Overlay {
             window_size: ps,
             window_margin: geom.window_margin * self.dpi_scale,
         };
-        let (cx, cy) = hook::cursor_pos();
-        let x = cx - pgeom.window_margin.round() as i32;
-        let y = cy - pgeom.window_margin.round() as i32;
-        let cur = (x, y, win_w as i32, win_h as i32);
-        if self.force_topmost || cur != self.last_window {
-            unsafe {
-                SetWindowPos(
-                    self.hwnd,
-                    HWND_TOPMOST,
-                    x,
-                    y,
-                    win_w as i32,
-                    win_h as i32,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
-            self.last_window = cur;
-            if self.force_topmost {
-                self.last_z_order_refresh_s = now;
-            }
-            self.force_topmost = false;
-        }
-        if redraw || !self.frame_ready {
+        let redraw = size_changed || visual_changed || !self.frame_ready;
+        if redraw {
             self.compositor.draw(
                 &pgeom,
                 &self.anim,
                 &self.textures,
                 self.cursor_opacity,
             );
-            self.compositor.present(self.hwnd, self.cursor_opacity);
+        }
+
+        // 位图准备好后再取位置，避免用帧开头的手势样本定位窗口。
+        let cursor = hook::system_cursor_pos().unwrap_or_else(hook::cursor_pos);
+        if redraw {
+            let margin = pgeom.window_margin.round() as i32;
+            let position = (cursor.0 - margin, cursor.1 - margin);
+            if !self.compositor.present(self.hwnd, position, self.cursor_opacity) {
+                self.frame_ready = false;
+                self.follow_cursor();
+                return;
+            }
+            self.placement = Some(CursorPlacement { position, margin });
             self.frame_ready = true;
         }
+        self.move_cursor_window(cursor, self.force_topmost.then_some(now));
     }
 
     fn toggle_enabled(&mut self, enabled: bool) {
@@ -1011,6 +1094,7 @@ impl Overlay {
             system_cursor::restore();
             unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         }
+        self.sync_follow_timer();
     }
 
     fn open_settings(&mut self) {
@@ -1045,25 +1129,15 @@ impl Overlay {
         if (g.cursor_width - self.geom.cursor_width).abs() > 0.001 {
             self.locator.reset();
             self.geom = g;
+            self.frame_ready = false;
             self.force_topmost = true;
-        }
-    }
-
-    fn handle_tray(&mut self, lparam: u32) {
-        if lparam == WM_RBUTTONUP as u32 || lparam == WM_CONTEXTMENU as u32 {
-            crate::tray::show_menu(self.hwnd, self.cursor_enabled);
-        } else if lparam == WM_LBUTTONUP as u32 {
-            self.open_settings();
         }
     }
 }
 
 fn now_seconds() -> f64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
 fn rand_f() -> f64 {
