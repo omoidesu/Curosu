@@ -1,6 +1,6 @@
 //! 设置面板的侧栏、固定搜索栏与分区滚动。
 use super::*;
-use crate::settings::LocatorEffect;
+use crate::settings::{ClickEffect, LocatorEffect};
 use egui::{pos2, vec2, Align2, Color32, Context, FontId, Key, Layout, Rect, Sense, Stroke, Ui};
 
 const HEADER: f32 = 145.0;
@@ -9,7 +9,13 @@ const ROW_GAP: f32 = 3.0;
 const DROPDOWN_ROW: f32 = 52.0;
 const USAGE_ROW: f32 = 36.0;
 const SECTIONS: [&str; 4] = ["光标", "音效", "系统", "成就"];
-const APP_SECTIONS: [&str; 2] = ["添加规则", "规则列表"];
+const APP_SECTIONS: [&str; 2] = ["添加应用", "应用列表"];
+pub(super) const CLICK_EFFECTS: [(&str, ClickEffect); 4] = [
+    ("关闭", ClickEffect::Off),
+    ("波纹", ClickEffect::Ripple),
+    ("粒子", ClickEffect::Particles),
+    ("波纹与粒子", ClickEffect::Both),
+];
 const LOCATOR_EFFECTS: [(&str, LocatorEffect); 5] = [
     ("光标放大", LocatorEffect::Magnify),
     ("聚光灯", LocatorEffect::Spotlight),
@@ -19,14 +25,19 @@ const LOCATOR_EFFECTS: [(&str, LocatorEffect); 5] = [
 ];
 
 fn section_tops(show_effect: bool, usage_row: bool) -> [f32; 4] {
+    // 点击效果下拉框和四个开关在定位选项后面。
     let audio = 394.0
+        + DROPDOWN_ROW
+        + ROW_GAP
+        + 4.0 * (34.0 + ROW_GAP)
         + if show_effect {
             ROW_GAP + DROPDOWN_ROW
         } else {
             0.0
         };
     let system = audio + 264.0;
-    let medals = system + 122.0 + if usage_row { ROW_GAP + USAGE_ROW } else { 0.0 };
+    let medals =
+        system + 122.0 + 34.0 + ROW_GAP + if usage_row { ROW_GAP + USAGE_ROW } else { 0.0 };
     [0.0, audio, system, medals]
 }
 
@@ -43,6 +54,8 @@ pub(super) struct View {
     main: Navigation,
     rules: Navigation,
     in_rules: bool,
+    in_profile: bool,
+    pub(super) editing_app: Option<String>,
     images: Option<Images>,
     pub(super) shelf: medals::Shelf,
     pub(super) wysi_requested: bool,
@@ -191,7 +204,7 @@ fn sidebar(
         back = resp.clicked();
         r.top()
     } else {
-        rect.bottom()
+        rect.bottom() - if narrow { 70.0 } else { 130.0 }
     };
     for (a, b) in [
         (rect.top(), top),
@@ -203,6 +216,99 @@ fn sidebar(
         }
     }
     back
+}
+
+fn profile_link(ui: &mut Ui, side: Rect) -> bool {
+    let narrow = side.width() < 100.0;
+    let top = side.bottom() - if narrow { 70.0 } else { 130.0 };
+    let r = Rect::from_min_max(pos2(side.left(), top), side.max).shrink(8.0);
+    let link = ui
+        .interact(r, ui.make_persistent_id("profile"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let tint = if link.hovered() || link.has_focus() {
+        ui.painter().rect_filled(r, 6.0, BG);
+        TEXT
+    } else {
+        MUTED
+    };
+    let p = if narrow {
+        r.center()
+    } else {
+        r.min + vec2(22.0, 22.0)
+    };
+    for (i, h) in [10.0, 17.0, 13.0].into_iter().enumerate() {
+        ui.painter().rect_filled(
+            Rect::from_min_size(p + vec2(i as f32 * 6.0 - 8.0, 8.0 - h), vec2(4.0, h)),
+            1.5,
+            tint,
+        );
+    }
+    if !narrow {
+        text_at(
+            ui,
+            p + vec2(20.0, 0.0),
+            Align2::LEFT_CENTER,
+            "个人统计",
+            15.0,
+            tint,
+        );
+        chevron(
+            ui,
+            r.right_top() + vec2(-16.0, 22.0),
+            vec2(1.0, 0.0),
+            5.0,
+            tint,
+        );
+    }
+    link.on_hover_text("查看个人统计").clicked()
+}
+
+fn profile_page(ui: &mut Ui, side: Rect, body: Rect, s: &mut Settings, unlocked: Medals) -> bool {
+    let back = sidebar(ui, side, &mut Navigation::default(), &[], &[], true);
+    let (header, content) = body.split_top_bottom_at_y(body.top() + 66.0);
+    drag_window(
+        ui,
+        Rect::from_min_max(header.min, header.max - vec2(86.0, 0.0)),
+    );
+    text_at(
+        ui,
+        header.left_center() + vec2(12.0, 0.0),
+        Align2::LEFT_CENTER,
+        "个人统计",
+        29.0,
+        TEXT,
+    );
+    for (offset, close) in [(63.0, false), (23.0, true)] {
+        chrome_button(
+            ui,
+            Rect::from_center_size(header.right_top() + vec2(-offset, 22.0), vec2(38.0, 32.0)),
+            close,
+        );
+    }
+    let mut panel = ui.child_ui_with_id_source(
+        content,
+        Layout::top_down(egui::Align::Min),
+        "profile-page",
+        None,
+    );
+    panel.set_clip_rect(content);
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .drag_to_scroll(false)
+        .show(&mut panel, |ui| {
+            switch(
+                ui,
+                "记录鼠标统计",
+                &mut s.collect_stats,
+                true,
+                Some(
+                    "仅在本机保存汇总数据。关闭后暂停更新，保留历史记录。使用时间与成就仍会累计。",
+                ),
+            );
+            ui.add_space(8.0);
+            profile::draw(ui, unlocked);
+        });
+    back || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
 }
 
 fn drag_window(ui: &Ui, r: Rect) {
@@ -269,7 +375,7 @@ fn header(ui: &mut Ui, body: Rect, offset: f32, nav: &mut Navigation, rules: boo
     u.painter().rect_filled(r, 0.0, bg);
     let (title, subtitle, placeholder) = if rules {
         (
-            "应用光标规则",
+            "应用独立配置",
             "仅当对应应用在前台时生效",
             "搜索已添加的应用",
         )
@@ -371,6 +477,13 @@ impl SettingsApp {
         let screen = ui.max_rect();
         let width = if screen.width() >= 550.0 { 170.0 } else { 60.0 };
         let (side, body) = screen.split_left_right_at_x(screen.min.x + width);
+        if self.view.in_profile {
+            if profile_page(ui, side, body, s, unlocked) {
+                self.view.in_profile = false;
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
         let px = (20.0 * ui.ctx().pixels_per_point()).round() as u32;
         if self
             .view
@@ -399,6 +512,7 @@ impl SettingsApp {
         let esc =
             !popup_open && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         let back = sidebar(ui, side, nav, icons, titles, rules);
+        let mut open_profile = !rules && profile_link(ui, side);
         // 退出 +FL 的这一帧就恢复设置内容，避免只剩侧栏闪一下。
         let esc = esc && !self.view.shelf.cancel_flashlight();
         if rules || !nav.query.is_empty() || nav.scroll_to.is_some_and(|idx| idx != 3) {
@@ -410,6 +524,7 @@ impl SettingsApp {
         } else if back || esc {
             if rules {
                 self.view.in_rules = false;
+                self.view.editing_app = None;
                 self.view.rules = Navigation::default();
             } else {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -472,7 +587,7 @@ impl SettingsApp {
                 }
                 self.rule_list_section(content, s, &query);
             } else {
-                open_rules = main_sections(
+                let action = main_sections(
                     content,
                     s,
                     &query,
@@ -480,6 +595,8 @@ impl SettingsApp {
                     &mut self.view.shelf,
                     usage_row,
                 );
+                open_rules = action == Some(Page::Apps);
+                open_profile |= action == Some(Page::Profile);
             }
             viewport.min.y
         });
@@ -523,7 +640,12 @@ impl SettingsApp {
                 ui.ctx().request_repaint();
             }
         }
-        if open_rules {
+        if open_profile {
+            self.view.shelf.cancel_flashlight();
+            self.view.in_profile = true;
+            ui.memory_mut(|m| m.close_popup());
+            ui.ctx().request_repaint();
+        } else if open_rules {
             self.refresh_selectable_windows();
             self.view.in_rules = true;
             self.view.rules = Navigation {
@@ -561,6 +683,12 @@ fn choice_row<T: Copy + Eq>(
     });
 }
 
+#[derive(PartialEq)]
+enum Page {
+    Apps,
+    Profile,
+}
+
 fn main_sections(
     ui: &mut Ui,
     s: &mut Settings,
@@ -568,9 +696,9 @@ fn main_sections(
     unlocked: Medals,
     shelf: &mut medals::Shelf,
     usage_row: bool,
-) -> bool {
+) -> Option<Page> {
     let mut found = false;
-    let mut open = false;
+    let mut open = None;
     let hit = |title: &str| title.contains(query);
     let default = Settings::default();
     let cursor = hit("光标");
@@ -581,7 +709,12 @@ fn main_sections(
         || hit("晃动鼠标定位 快速晃动 查找鼠标 找到鼠标 寻找光标 放大指针 摇动 定位效果 光标拖尾")
         || hit("惯性追踪 弹簧伸缩 漫画箭头")
         || LOCATOR_EFFECTS.iter().any(|(label, _)| hit(label));
-    if size || opacity || animation || locate {
+    let click = cursor || hit("点击效果 点击波纹 粒子 特效 ripple particles");
+    let trail = cursor || hit("常驻拖尾 鼠标拖尾 光标拖尾 轨迹 trail");
+    let spinner = cursor || hit("转盘效果 转圈 圈数 转速 spinner rpm");
+    let typing = cursor || hit("打字时隐藏光标 键盘输入 typing");
+    let seasonal = cursor || hit("节日与日期彩蛋 特效 seasonal");
+    if size || opacity || animation || locate || click || trail || spinner || typing || seasonal {
         found = true;
         section_title(ui, SECTIONS[0], 42.0);
         if size {
@@ -646,6 +779,48 @@ fn main_sections(
             } else if was_enabled {
                 // 下拉框随开关消失后，egui 不再替它处理外部点击。
                 ui.memory_mut(|m| m.close_popup());
+            }
+        }
+        if click {
+            ui.add_space(ROW_GAP);
+            choice_row(
+                ui,
+                "点击效果",
+                &mut s.click_effect,
+                default.click_effect,
+                &CLICK_EFFECTS,
+                Some("按下鼠标时在点击处显示，进入全屏后暂停。"),
+            );
+        }
+        for (show, title, value, hint) in [
+            (
+                trail,
+                "常驻拖尾",
+                &mut s.cursor_trail,
+                "光标移动时留下短暂的轨迹。可与晃动定位独立使用。",
+            ),
+            (
+                spinner,
+                "转盘效果",
+                &mut s.spinner,
+                "按住鼠标绕按下点转满一圈，显示圈数和每分钟转速。",
+            ),
+            (
+                seasonal,
+                "节日与日期彩蛋",
+                &mut s.seasonal,
+                "在特定日期点击时显示限定特效，按本地日期切换。",
+            ),
+            (
+                typing,
+                "打字时隐藏光标",
+                &mut s.hide_while_typing,
+                "输入文字时暂时隐藏，移动、点击或滚动鼠标即可恢复。拖动和全屏时不隐藏。",
+            ),
+        ] {
+            if show {
+                ui.add_space(ROW_GAP);
+                switch(ui, title, value, false, Some(hint));
             }
         }
         ui.add_space(8.0);
@@ -714,28 +889,49 @@ fn main_sections(
     }
     let system = hit("系统");
     let auto = system || hit("开机自启 开机启动");
-    let apps = system || hit("应用光标规则 管理应用 全屏例外 始终隐藏 全屏时仍显示 游戏");
-    if auto || apps || usage_row {
+    let power = system || hit("低功耗模式 省电 节能 性能 帧率");
+    let apps =
+        system || hit("应用独立配置 应用光标规则 管理应用 全屏例外 始终隐藏 全屏时仍显示 游戏");
+    let stats = !query.is_empty() && hit("个人统计 记录鼠标统计 热力图 点击次数 移动距离 profile");
+    if auto || apps || usage_row || power || stats {
         found = true;
         section_title(ui, SECTIONS[2], 38.0);
         if auto {
             switch(ui, "开机自启", &mut s.auto_start, default.auto_start, None);
             ui.add_space(ROW_GAP);
         }
-        if apps {
+        if power {
+            switch(
+                ui,
+                "低功耗模式",
+                &mut s.low_power,
+                false,
+                Some("降低刷新频率和特效开销，停用高精度计时请求。"),
+            );
+            ui.add_space(ROW_GAP);
+        }
+        for (show, title, label, page) in [
+            (apps, "应用独立配置", "管理应用", Page::Apps),
+            (stats, "个人统计", "查看统计", Page::Profile),
+        ] {
+            if !show {
+                continue;
+            }
             let r = form_row(ui, 40.0);
             ui.painter().rect_filled(r, 5.0, ROW);
             text_at(
                 ui,
                 r.left_center() + vec2(9.0, 0.0),
                 Align2::LEFT_CENTER,
-                "应用光标规则",
+                title,
                 14.0,
                 TEXT,
             );
             let button =
                 Rect::from_min_max(r.right_top() + vec2(-163.0, 5.0), r.max - vec2(5.0, 5.0));
-            open = action_button(ui, button, "管理应用", false).clicked();
+            if action_button(ui, button, label, false).clicked() {
+                open = Some(page);
+            }
         }
         if usage_row {
             if apps {
@@ -859,6 +1055,42 @@ mod tests {
         tip
     }
 
+    fn label_pos(out: &egui::FullOutput, label: &str) -> Pos2 {
+        // 搜索词可能和控件文字完全相同，排除固定搜索栏。
+        out.shapes
+            .iter()
+            .rev()
+            .find_map(|item| match &item.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    let p = t.visual_bounding_rect().center();
+                    (item.clip_rect.contains(p) && item.clip_rect.bottom() > HEADER).then_some(p)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing visible control {label}"))
+    }
+
+    fn click_label(ctx: &Context, app: &mut SettingsApp, s: &mut Settings, label: &str) {
+        run_frame(ctx, app, s, hamster(), vec![]);
+        let out = run_frame(ctx, app, s, hamster(), vec![]);
+        let pos = label_pos(&out, label);
+        run_frame(ctx, app, s, hamster(), vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            run_frame(
+                ctx,
+                app,
+                s,
+                hamster(),
+                vec![Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Default::default(),
+                }],
+            );
+        }
+    }
+
     #[test]
     fn slider_hover_keeps_one_opaque_line_and_a_steady_cursor() {
         let ctx = Context::default();
@@ -866,12 +1098,15 @@ mod tests {
         let mut app = app();
         let mut s = Settings::default();
         run_frame(&ctx, &mut app, &mut s, hamster(), vec![]);
-        for (x, y, value) in [
-            (420.0, 213.0, "30 px"),
-            (530.0, 269.0, "100%"),
-            (538.0, 495.0, "100%"),
-            (538.0, 587.0, "100%"),
+        for (x, title, value) in [
+            (420.0, "光标大小", "30 px"),
+            (530.0, "不透明度", "100%"),
+            (538.0, "敲击音量", "100%"),
+            (538.0, "悬停音量", "100%"),
         ] {
+            app.view.main.query = title.to_owned();
+            let layout = run_frame(&ctx, &mut app, &mut s, hamster(), vec![]);
+            let y = label_pos(&layout, title).y + 10.;
             let mut events = vec![Event::PointerMoved(pos2(x, y))];
             for _ in 0..30 {
                 let out = run_frame(
@@ -904,6 +1139,17 @@ mod tests {
             hover_sound_enabled: false,
             ..Default::default()
         };
+        app.view.main.query = "音效".into();
+        let layout = run_frame(&ctx, &mut app, &mut s, hamster(), vec![]);
+        let y = label_pos(&layout, "悬停音量").y + 10.;
+        let disabled = run_frame(
+            &ctx,
+            &mut app,
+            &mut s,
+            hamster(),
+            vec![Event::PointerMoved(pos2(538., y))],
+        );
+        app.view.main.query.clear();
         let mut draw = |events| run_frame(&ctx, &mut app, &mut s, hamster(), events);
         let button = |pos, pressed| Event::PointerButton {
             pos,
@@ -912,7 +1158,6 @@ mod tests {
             modifiers: Default::default(),
         };
         draw(vec![]);
-        let disabled = draw(vec![Event::PointerMoved(pos2(538.0, 587.0))]);
         assert!(slider_tip(&disabled).is_none());
         assert_eq!(
             disabled.platform_output.cursor_icon,
@@ -1466,6 +1711,41 @@ mod tests {
     }
 
     #[test]
+    fn new_controls_are_searchable_and_profile_can_pause_collection_and_return() {
+        let ctx = Context::default();
+        setup_style(&ctx);
+        let mut app = app();
+        let mut s = Settings::default();
+        for label in [
+            "常驻拖尾",
+            "转盘效果",
+            "节日与日期彩蛋",
+            "打字时隐藏光标",
+            "低功耗模式",
+        ] {
+            app.view.main.query = label.to_owned();
+            click_label(&ctx, &mut app, &mut s, label);
+        }
+        assert!(s.cursor_trail && s.spinner && s.seasonal && s.hide_while_typing && s.low_power);
+        app.view.main.query = "粒子".into();
+        for (label, effect) in CLICK_EFFECTS.into_iter().rev() {
+            click_label(&ctx, &mut app, &mut s, "点击效果");
+            click_label(&ctx, &mut app, &mut s, label);
+            assert_eq!(s.click_effect, effect);
+        }
+        app.view.main.query.clear();
+        click_label(&ctx, &mut app, &mut s, "个人统计");
+        assert!(app.view.in_profile && s.collect_stats);
+        click_label(&ctx, &mut app, &mut s, "记录鼠标统计");
+        assert!(!s.collect_stats);
+        click_label(&ctx, &mut app, &mut s, "返回");
+        assert!(!app.view.in_profile);
+        app.view.main.query = "热力图".into();
+        click_label(&ctx, &mut app, &mut s, "查看统计");
+        assert!(app.view.in_profile);
+    }
+
+    #[test]
     fn setting_controls_and_section_links_are_clickable() {
         let ctx = Context::default();
         setup_style(&ctx);
@@ -1496,11 +1776,13 @@ mod tests {
         assert!(labels.iter().any(|t| t == "Hamster Wheel"));
         assert!(click(50.0, 320.0).iter().any(|t| t == "光标大小"));
         click(50.0, 413.0);
-        assert!(click(440.0, 446.0).iter().any(|t| t == "应用光标规则"));
-        assert!(click(84.0, 696.0).iter().any(|t| t == "敲击音效"));
-        assert!(click(50.0, 320.0).iter().any(|t| t == "光标大小"));
-        click(508.0, 541.0);
-        click(508.0, 369.0);
+        click_label(&ctx, &mut app, &mut s, "管理应用");
+        assert!(app.view.in_rules);
+        click_label(&ctx, &mut app, &mut s, "返回");
+        click_label(&ctx, &mut app, &mut s, "音效");
+        click_label(&ctx, &mut app, &mut s, "悬停音效");
+        click_label(&ctx, &mut app, &mut s, "光标");
+        click_label(&ctx, &mut app, &mut s, "晃动鼠标定位");
         assert!(s.shake_to_locate);
         assert!(!s.hover_sound_enabled);
         assert_eq!(s.cursor_width, 30.0);

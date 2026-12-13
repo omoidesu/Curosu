@@ -5,31 +5,47 @@
 use crate::log::log;
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::LPARAM;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SetWindowsHookExW, UnhookWindowsHookEx, CallNextHookEx, MSLLHOOKSTRUCT, WH_MOUSE_LL,
-    GetCursorPos,
-    WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_XBUTTONDOWN,
+    CallNextHookEx, GetCursorPos, SetWindowsHookExW, UnhookWindowsHookEx, MSLLHOOKSTRUCT,
+    WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
 };
 
 pub static CURSOR_X: AtomicI32 = AtomicI32::new(0);
 pub static CURSOR_Y: AtomicI32 = AtomicI32::new(0);
-/// 按下边沿（消费一次）
-pub static PRESS_PENDING: AtomicBool = AtomicBool::new(false);
-/// 按下事件时的精确光标位置（在回调中同步记录，与 C# 一致）
-pub static PRESS_X: AtomicI32 = AtomicI32::new(0);
-pub static PRESS_Y: AtomicI32 = AtomicI32::new(0);
 /// 钩子回调计数（健康监测用：区分"没动鼠标"与"钩子已死"）
 pub static EVENT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 static mut HOOK: *mut c_void = std::ptr::null_mut();
 
 // WH_MOUSE_LL 回调与覆盖层消息循环在同一线程。只保留一组节拍所需的按下时间，
-// 避免低帧率时 PRESS_PENDING 将同一帧里的多次按下合并成一次。
+// 节拍只计左右键，统计包含全部按键，避免低帧率下合并多次按下。
 thread_local! {
     static TAPS: Cell<([u32; 16], usize)> = const { Cell::new(([0; 16], 0)) };
+    static PRESSES: Cell<Presses> = const { Cell::new(Presses { points: [(0, 0); 16], len: 0 }) };
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Presses {
+    points: [(i32, i32); 16],
+    len: usize,
+}
+
+impl Presses {
+    pub(super) fn push(&mut self, pos: (i32, i32)) {
+        if self.len == self.points.len() {
+            self.points.rotate_left(1);
+            self.len -= 1;
+        }
+        self.points[self.len] = pos;
+        self.len += 1;
+    }
+
+    pub(super) fn positions(&self) -> &[(i32, i32)] {
+        &self.points[..self.len]
+    }
 }
 
 fn record_tap(time_ms: u32) {
@@ -51,7 +67,11 @@ pub(super) fn clear_taps() {
     TAPS.take();
 }
 
-unsafe extern "system" fn low_level_mouse_proc(_ncode: i32, wparam: usize, lparam: LPARAM) -> isize {
+unsafe extern "system" fn low_level_mouse_proc(
+    _ncode: i32,
+    wparam: usize,
+    lparam: LPARAM,
+) -> isize {
     if _ncode >= 0 {
         let data = lparam as *const MSLLHOOKSTRUCT;
         let pt = (*data).pt;
@@ -65,9 +85,9 @@ unsafe extern "system" fn low_level_mouse_proc(_ncode: i32, wparam: usize, lpara
                 if matches!(wparam as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
                     record_tap((*data).time);
                 }
-                PRESS_X.store(pt.x, Ordering::Relaxed);
-                PRESS_Y.store(pt.y, Ordering::Relaxed);
-                PRESS_PENDING.store(true, Ordering::Relaxed);
+                let mut presses = PRESSES.get();
+                presses.push((pt.x, pt.y));
+                PRESSES.set(presses);
             }
             _ => {}
         }
@@ -97,7 +117,7 @@ pub fn install() -> bool {
 
 pub fn uninstall() {
     clear_taps();
-    PRESS_PENDING.store(false, Ordering::Relaxed);
+    take_presses();
     unsafe {
         if !HOOK.is_null() {
             UnhookWindowsHookEx(HOOK);
@@ -117,18 +137,16 @@ pub fn init_position() {
     }
 }
 
-/// 读取并消费一次按下边沿。
-pub fn take_press() -> bool {
-    PRESS_PENDING.swap(false, Ordering::Relaxed)
+/// 一帧内的每次点击保留各自位置，读完即清空。
+pub(super) fn take_presses() -> Presses {
+    PRESSES.take()
 }
 
 pub fn cursor_pos() -> (i32, i32) {
-    (CURSOR_X.load(Ordering::Relaxed), CURSOR_Y.load(Ordering::Relaxed))
-}
-
-/// 最近一次按下事件的光标位置（事件级精度）。
-pub fn press_pos() -> (i32, i32) {
-    (PRESS_X.load(Ordering::Relaxed), PRESS_Y.load(Ordering::Relaxed))
+    (
+        CURSOR_X.load(Ordering::Relaxed),
+        CURSOR_Y.load(Ordering::Relaxed),
+    )
 }
 
 /// 当前钩子回调计数。
@@ -150,6 +168,21 @@ pub fn poll_position() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinct_press_positions_survive_a_slow_frame_without_replay() {
+        let mut presses = Presses::default();
+        for i in 0..18 {
+            presses.push((i, -i));
+        }
+        PRESSES.set(presses);
+        assert!(take_presses()
+            .positions()
+            .iter()
+            .copied()
+            .eq((2..18).map(|i| (i, -i))));
+        assert!(take_presses().positions().is_empty());
+    }
 
     #[test]
     fn taps_are_bounded_ordered_and_consumed_only_once() {

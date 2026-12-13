@@ -282,6 +282,15 @@ struct Press {
     dpi: f64,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct SpinReading {
+    pub center: (i32, i32),
+    pub laps: u32,
+    pub new_lap: bool,
+    pub rpm: f64,
+    pub winding: f64,
+}
+
 #[derive(Default)]
 pub(super) struct Achievements {
     dir: PathBuf,
@@ -347,13 +356,14 @@ impl Achievements {
         }
     }
 
-    pub(super) fn begin(&mut self, center: (i32, i32), dpi_scale: f64) {
+    pub(super) fn begin(&mut self, center: (i32, i32), dpi_scale: f64, measure: bool) {
         let star = (!self.unlocked.contains(Medal::GrayThaumaturgy)).then(|| {
             let mut star = Star::default();
             star.sample(center, dpi_scale, 0.0);
             star
         });
-        if star.is_some()
+        if measure
+            || star.is_some()
             || [
                 Medal::HamsterWheel,
                 Medal::Cyclone,
@@ -372,10 +382,12 @@ impl Achievements {
         }
     }
 
-    pub(super) fn sample(&mut self, position: (i32, i32), dpi: f64) {
+    pub(super) fn sample(&mut self, position: (i32, i32), dpi: f64) -> Option<SpinReading> {
+        let mut reading = None;
         if let Some(press) = &mut self.tracking {
             let now = press.start.elapsed().as_secs_f64();
             press.spin.sample(position, now);
+            reading = Some(press.spin.reading(now));
             if press.dpi != dpi {
                 // 五芒星以按下点起笔，跨不同缩放比例的显示器后不能中途重新起笔。
                 press.star = None;
@@ -388,10 +400,15 @@ impl Achievements {
                 self.queue(Medal::GrayThaumaturgy);
             }
         }
+        reading
+    }
+
+    pub(super) fn cancel_press(&mut self) {
+        self.tracking = None;
     }
 
     pub(super) fn cancel_tracking(&mut self) {
-        self.tracking = None;
+        self.cancel_press();
         self.rhythm = Rhythm::default();
         self.infinity = Infinity::default();
         self.triangle = Triangle::default();
@@ -511,7 +528,7 @@ mod tests {
             let mut achievement = locked();
             let mut anim = CursorAnim::default();
             anim.begin_press(AnimationStyle::Lazer);
-            achievement.begin(CENTRE, 1.5);
+            achievement.begin(CENTRE, 1.5, false);
             trace_laps(&mut achievement, TARGET_LAPS, direction);
             assert!(achievement.take_ready(anim.is_idle()).is_empty());
             anim.angle = 360.0 * f64::from(direction);
@@ -527,7 +544,7 @@ mod tests {
             );
             assert!(achievement.take_ready(true).is_empty());
             achievement.unlocked = Medals::for_test(&[Medal::HamsterWheel]);
-            achievement.begin(CENTRE, 1.0);
+            achievement.begin(CENTRE, 1.0, false);
             assert!(achievement.tracking.is_some()); // Cyclone 尚未获得
             achievement.unlocked = Medals::for_test(&[
                 Medal::HamsterWheel,
@@ -537,19 +554,31 @@ mod tests {
                 Medal::GrayThaumaturgy,
             ]);
             achievement.cancel_tracking();
-            achievement.begin(CENTRE, 1.0);
+            achievement.begin(CENTRE, 1.0, false);
             assert!(achievement.tracking.is_none());
+            achievement.begin(CENTRE, 1.0, true);
+            trace_laps(&mut achievement, 101, direction);
+            assert_eq!(
+                achievement
+                    .tracking
+                    .as_ref()
+                    .unwrap()
+                    .spin
+                    .reading(25.0)
+                    .laps,
+                101
+            );
         }
     }
 
     #[test]
     fn separate_presses_and_incomplete_laps_do_not_unlock() {
         let mut achievement = locked();
-        achievement.begin(CENTRE, 1.0);
+        achievement.begin(CENTRE, 1.0, false);
         trace_laps(&mut achievement, TARGET_LAPS - 2, 1);
         achievement.release(AnimationStyle::Lazer);
         assert!(achievement.take_ready(true).is_empty());
-        achievement.begin(CENTRE, 1.0);
+        achievement.begin(CENTRE, 1.0, false);
         trace_laps(&mut achievement, 2, -1);
         achievement.release(AnimationStyle::Lazer);
         assert!(achievement.take_ready(true).is_empty());
@@ -560,7 +589,7 @@ mod tests {
         for style in [AnimationStyle::Classic, AnimationStyle::Lazer] {
             for laps in [98, 99, 100, 101] {
                 let mut state = locked();
-                state.begin(CENTRE, 1.0);
+                state.begin(CENTRE, 1.0, false);
                 trace_laps(&mut state, laps, -1);
                 assert!(state.take_ready(true).is_empty());
                 state.release(style);
@@ -601,12 +630,12 @@ mod tests {
         ];
         draw(&mut state, &star, false);
         assert!(state.pending.is_empty());
-        state.begin(star[0], 1.);
+        state.begin(star[0], 1., false);
         state.sample(star[0], 1.5);
         draw(&mut state, &star, true);
         state.release(AnimationStyle::Lazer);
         assert!(state.pending.is_empty());
-        state.begin(star[0], 1.);
+        state.begin(star[0], 1., false);
         draw(&mut state, &star, true);
         state.release(AnimationStyle::Lazer);
         assert_eq!(state.take_ready(true), [Medal::GrayThaumaturgy]);
@@ -663,7 +692,7 @@ mod tests {
     #[test]
     fn back_and_forth_motion_and_shortcuts_through_the_centre_do_not_count() {
         let mut achievement = locked();
-        achievement.begin(CENTRE, 1.0);
+        achievement.begin(CENTRE, 1.0, false);
         let (x, y) = CENTRE;
         for _ in 0..(TARGET_LAPS * 4) {
             for position in [(x + 100, y), (x, y + 100), (x + 100, y), (x - 100, y)] {
@@ -677,7 +706,7 @@ mod tests {
     #[test]
     fn leaving_the_overlay_interrupts_tracking() {
         let mut achievement = locked();
-        achievement.begin(CENTRE, 1.0);
+        achievement.begin(CENTRE, 1.0, false);
         trace_laps(&mut achievement, TARGET_LAPS, 1);
         achievement.cancel_tracking();
         achievement.release(AnimationStyle::Lazer);
@@ -689,7 +718,7 @@ mod tests {
         for earned in [vec![], vec![Medal::HamsterWheel], vec![Medal::Cyclone]] {
             let mut state = locked();
             state.unlocked = Medals::for_test(&earned);
-            state.begin((0, 0), 1.0);
+            state.begin((0, 0), 1.0, false);
             let spin = &mut state.tracking.as_mut().unwrap().spin;
             for i in 0..=400 {
                 let p = [(100, 0), (0, 100), (-100, 0), (0, -100)][i % 4];
@@ -859,7 +888,7 @@ mod tests {
     fn perfect_orbit_works_in_both_animations_without_changing_lazer_awards() {
         for style in [AnimationStyle::Classic, AnimationStyle::Lazer] {
             let mut state = locked();
-            state.begin((0, 0), 1.0);
+            state.begin((0, 0), 1.0, false);
             let spin = &mut state.tracking.as_mut().unwrap().spin;
             for i in 0..=240 {
                 let t = f64::from(i) / 24.0;

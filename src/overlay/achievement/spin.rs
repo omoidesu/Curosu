@@ -11,6 +11,9 @@ pub(super) struct Spin {
     previous: Option<(f64, f64, f64)>,
     winding: f64,
     laps: u32,
+    lap_start: Option<f64>,
+    last_rpm: f64,
+    new_lap: bool,
     speed: Speed,
     cyclone: bool,
     orbit: Orbit,
@@ -25,6 +28,9 @@ impl Spin {
             previous: None,
             winding: 0.0,
             laps: 0,
+            lap_start: None,
+            last_rpm: 0.0,
+            new_lap: false,
             speed: Speed::default(),
             cyclone: false,
             orbit: Orbit::default(),
@@ -49,10 +55,26 @@ impl Spin {
         self.perfect_orbit
     }
 
-    pub(super) fn sample(&mut self, position: (i32, i32), now: f64) {
-        if self.hundred_turns() && self.cyclone && self.perfect_orbit {
-            return;
+    pub(super) fn reading(&self, now: f64) -> super::SpinReading {
+        // 用最近一整圈的过线时间计算转速。停转时读数平滑回落到零。
+        let elapsed = now - self.lap_start.unwrap_or(now);
+        let rpm = if self.new_lap {
+            self.last_rpm
+        } else {
+            let idle = (now - self.speed.last_motion - 0.12).max(0.0);
+            self.last_rpm.min(60.0 / elapsed.max(0.001)) * (1.0 - idle / 0.35).max(0.0)
+        };
+        super::SpinReading {
+            center: self.center,
+            laps: self.laps,
+            new_lap: self.new_lap,
+            rpm,
+            winding: self.winding,
         }
+    }
+
+    pub(super) fn sample(&mut self, position: (i32, i32), now: f64) {
+        self.new_lap = false;
         let x = f64::from(position.0) - f64::from(self.center.0);
         let y = f64::from(position.1) - f64::from(self.center.1);
         if x * x + y * y < self.min_radius_sq {
@@ -69,6 +91,8 @@ impl Spin {
         let valid_time = now > before && now - before <= 0.1;
         if !valid_time && (length_sq > 0.0 || now != before) {
             self.speed = Speed::default();
+            self.lap_start = None;
+            self.last_rpm = 0.0;
         }
         if length_sq == 0.0 {
             return;
@@ -80,13 +104,22 @@ impl Spin {
             return;
         }
         let delta = (px * y - py * x).atan2(px * x + py * y);
+        if delta != 0.0 && self.winding == 0.0 {
+            self.lap_start = Some(before);
+        }
         self.winding += delta;
         if self.winding.abs() >= TAU - EPSILON {
             self.laps = self.laps.saturating_add(1);
             self.winding -= TAU.copysign(self.winding);
+            self.new_lap = true;
+            let crossing = now - (now - before) * (self.winding / delta).clamp(0.0, 1.0);
+            let start = self.lap_start.replace(crossing);
+            self.last_rpm = start
+                .filter(|&t| valid_time && crossing > t)
+                .map_or(0.0, |t| 60.0 / (crossing - t));
         }
-        if valid_time && !self.cyclone {
-            self.cyclone = self.speed.advance(delta, before, now);
+        if valid_time {
+            self.cyclone |= self.speed.advance(delta, before, now);
         }
         if !self.perfect_orbit {
             self.perfect_orbit = self.orbit.advance(delta, px.hypot(py), x.hypot(y), now);
@@ -95,6 +128,8 @@ impl Spin {
 
     fn break_path(&mut self) {
         self.winding = 0.0;
+        self.lap_start = None;
+        self.last_rpm = 0.0;
         self.speed = Speed::default();
         self.orbit = Orbit::default();
     }
@@ -207,6 +242,21 @@ mod tests {
             spin.sample(path[i % 4], start + i as f64 * quarter);
         }
         start + turns as f64 * 4.0 * quarter
+    }
+
+    #[test]
+    fn readout_tracks_each_completed_lap_in_both_directions_and_settles_at_rest() {
+        for rpm in [240.0_f64, -500.0] {
+            let mut spin = Spin::new((0, 0), 1.0);
+            let now = rotate(&mut spin, 0., rpm, 105);
+            let state = spin.reading(now);
+            assert_eq!(state.laps, 105);
+            assert!(state.new_lap);
+            assert!((state.rpm - rpm.abs()).abs() < 0.01);
+            spin.sample((100, 0), now + 0.01);
+            assert!(!spin.reading(now + 0.01).new_lap);
+            assert_eq!(spin.reading(now + 0.6).rpm, 0.0);
+        }
     }
 
     #[test]

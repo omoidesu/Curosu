@@ -5,6 +5,7 @@ mod app_rules;
 mod controls;
 mod layout;
 mod medals;
+mod profile;
 
 use crate::log::log;
 use crate::overlay::{window_executable_name, Medal, Medals, MSG_SETTINGS_CHANGED};
@@ -21,7 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, EnumWindows, FindWindowW, GetWindowRect, GetWindowTextW, IsWindowVisible,
     PostMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, GWLP_WNDPROC, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, SW_HIDE,
-    SW_RESTORE, WM_NCHITTEST, WNDPROC,
+    SW_RESTORE, SW_SHOWMINNOACTIVE, WM_NCHITTEST, WNDPROC,
 };
 
 const APP_ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
@@ -275,14 +276,20 @@ impl SettingsApp {
             let h = SETTINGS_HWND.load(Ordering::SeqCst);
             if h != 0 {
                 unsafe {
+                    // eframe 0.28 会反复请求隐藏窗口无法收到的重绘消息。
+                    // 先最小化，让事件循环撤销待处理的重绘，再从任务栏隐藏。
+                    ShowWindow(h as HWND, SW_SHOWMINNOACTIVE);
                     ShowWindow(h as HWND, SW_HIDE);
                 }
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
         }
-        // 隐藏期间事件循环可能没有重绘事件，周期唤醒以处理后续命令。
-        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        // 可见时刷新时长、统计和成就。托盘使用 SW_RESTORE 原生唤醒窗口。
+        let h = SETTINGS_HWND.load(Ordering::SeqCst) as HWND;
+        if h.is_null() || unsafe { IsWindowVisible(h) } != 0 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
     }
 }
 
@@ -474,6 +481,7 @@ fn settings_thread(rx: Receiver<UiCmd>, settings: Arc<Mutex<Settings>>, hwnd_usi
 
 #[test]
 fn app_rule_picker_walkthrough() {
+    use crate::settings::{AppProfile, ClickEffect};
     use egui::{pos2, vec2, Event, PointerButton, Pos2, RawInput, Rect};
     // 扣除侧栏，分别模拟最小窗口和默认窗口中的可用宽度。
     for width in [320.0, 400.0] {
@@ -501,7 +509,7 @@ fn app_rule_picker_walkthrough() {
         let mut draw = |events: Vec<Event>| {
             let output = ctx.run(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width + 56.0, 640.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width + 56.0, 1100.0))),
                     events,
                     ..Default::default()
                 },
@@ -573,9 +581,34 @@ fn app_rule_picker_walkthrough() {
             "全屏时仍显示",
             "始终隐藏",
             "移除",
+            // 不添加显示规则也能独立配置。先试用再清空，再保存两个与全局不同的值。
+            "选择窗口…",
+            "Heroes3.exe",
+            "独立配置",
+            "自定义光标大小 · 全局 30 px",
+            "点击效果",
+            "波纹与粒子",
+            "收起",
+            "配置",
+            "全部跟随全局",
+            "常驻拖尾",
+            "开启",
+            "点击效果",
+            "波纹",
+            "收起",
         ] {
             click_on(label);
         }
         assert_eq!(settings.app_rules().count(), 0);
+        assert_eq!(
+            settings.app_profile("HEROES3.EXE"),
+            AppProfile {
+                cursor_trail: Some(true),
+                click_effect: Some(ClickEffect::Ripple),
+                ..Default::default()
+            }
+        );
+        assert!(!settings.cursor_trail);
+        assert_eq!(settings.click_effect, ClickEffect::Off);
     }
 }
