@@ -196,6 +196,10 @@ impl Medals {
         self.0.iter().all(Option::is_none)
     }
 
+    pub(crate) fn unlocked_count(&self) -> usize {
+        self.0.iter().flatten().count()
+    }
+
     pub(crate) fn cursor_ready(&self) -> bool {
         !self.contains(Medal::ThereYouAre)
             && Medal::ALL.into_iter().all(|m| {
@@ -218,7 +222,7 @@ impl Medals {
             Medal::ThereYouAre => return self.cursor_ready(),
             _ => return false,
         };
-        self.0.iter().flatten().count() >= needed
+        self.unlocked_count() >= needed
     }
 
     pub(crate) fn unlocked_at(&self, medal: Medal) -> Option<u64> {

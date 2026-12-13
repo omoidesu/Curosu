@@ -481,7 +481,7 @@ fn settings_thread(rx: Receiver<UiCmd>, settings: Arc<Mutex<Settings>>, hwnd_usi
 
 #[test]
 fn app_rule_picker_walkthrough() {
-    use crate::settings::{AppProfile, ClickEffect};
+    use crate::settings::{AppProfile, ClickEffect, MAX_TRAIL_LENGTH, MAX_TRAIL_WIDTH};
     use egui::{pos2, vec2, Event, PointerButton, Pos2, RawInput, Rect};
     // 扣除侧栏，分别模拟最小窗口和默认窗口中的可用宽度。
     for width in [320.0, 400.0] {
@@ -509,7 +509,7 @@ fn app_rule_picker_walkthrough() {
         let mut draw = |events: Vec<Event>| {
             let output = ctx.run(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width + 56.0, 1100.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width + 56.0, 1400.0))),
                     events,
                     ..Default::default()
                 },
@@ -553,12 +553,16 @@ fn app_rule_picker_walkthrough() {
             // 等弹出菜单完成布局，通过绘制出的文字定位选项，避免绑定固定屏幕坐标。
             draw(vec![]);
             let labels = draw(vec![]);
-            let pos = labels
+            let mut pos = labels
                 .iter()
                 .rev()
                 .find(|(s, _)| s == label || (label == "Heroes3.exe" && s.starts_with(label)))
                 .unwrap_or_else(|| panic!("missing {label} in {labels:?}"))
                 .1;
+            if matches!(label, "拖尾长度" | "拖尾粗细") {
+                // 保留标签的纵坐标，点击该行滑轨右端。
+                pos.x = width - 30.0;
+            }
             draw(vec![Event::PointerMoved(pos)]);
             for pressed in [true, false] {
                 draw(vec![Event::PointerButton {
@@ -581,16 +585,28 @@ fn app_rule_picker_walkthrough() {
             "全屏时仍显示",
             "始终隐藏",
             "移除",
-            // 不添加显示规则也能独立配置。先试用再清空，再保存两个与全局不同的值。
+            // 不添加显示规则也能独立配置。展开全部拖尾控件后仍能清空。
             "选择窗口…",
             "Heroes3.exe",
             "独立配置",
             "自定义光标大小 · 全局 30 px",
+            "常驻拖尾",
+            "开启",
+            "自定义拖尾长度 · 全局 180 px",
+            "自定义拖尾粗细 · 全局 14 px",
             "点击效果",
             "波纹与粒子",
             "收起",
             "配置",
             "全部跟随全局",
+            "常驻拖尾",
+            "开启",
+            "自定义拖尾长度 · 全局 180 px",
+            "拖尾长度",
+            "自定义拖尾粗细 · 全局 14 px",
+            "拖尾粗细",
+            "常驻拖尾",
+            "关闭",
             "常驻拖尾",
             "开启",
             "点击效果",
@@ -604,11 +620,15 @@ fn app_rule_picker_walkthrough() {
             settings.app_profile("HEROES3.EXE"),
             AppProfile {
                 cursor_trail: Some(true),
+                trail_length: Some(MAX_TRAIL_LENGTH),
+                trail_width: Some(MAX_TRAIL_WIDTH),
                 click_effect: Some(ClickEffect::Ripple),
                 ..Default::default()
             }
         );
         assert!(!settings.cursor_trail);
+        assert_eq!(settings.trail_length, 180.0);
+        assert_eq!(settings.trail_width, 14.0);
         assert_eq!(settings.click_effect, ClickEffect::Off);
     }
 }

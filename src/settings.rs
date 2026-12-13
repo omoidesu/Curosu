@@ -8,9 +8,23 @@ pub const MIN_CURSOR_WIDTH: f64 = 16.0;
 pub const MAX_CURSOR_WIDTH: f64 = 64.0;
 pub const MIN_CURSOR_OPACITY: f64 = 0.4;
 pub const MAX_CURSOR_OPACITY: f64 = 1.0;
+pub const MIN_TRAIL_LENGTH: f64 = 40.0;
+pub const MAX_TRAIL_LENGTH: f64 = 500.0;
+pub const DEFAULT_TRAIL_LENGTH: f64 = 180.0;
+pub const MIN_TRAIL_WIDTH: f64 = 4.0;
+pub const MAX_TRAIL_WIDTH: f64 = 32.0;
+pub const DEFAULT_TRAIL_WIDTH: f64 = 14.0;
 
 const fn default_cursor_opacity() -> f64 {
     1.0
+}
+
+const fn default_trail_length() -> f64 {
+    DEFAULT_TRAIL_LENGTH
+}
+
+const fn default_trail_width() -> f64 {
+    DEFAULT_TRAIL_WIDTH
 }
 
 const fn default_collect_stats() -> bool {
@@ -68,6 +82,10 @@ pub struct AppProfile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor_trail: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub trail_length: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trail_width: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub spinner: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hide_while_typing: Option<bool>,
@@ -91,6 +109,10 @@ pub struct Settings {
     pub click_effect: ClickEffect,
     #[serde(default)]
     pub cursor_trail: bool,
+    #[serde(default = "default_trail_length")]
+    pub trail_length: f64,
+    #[serde(default = "default_trail_width")]
+    pub trail_width: f64,
     #[serde(default)]
     pub spinner: bool,
     #[serde(default)]
@@ -131,6 +153,8 @@ impl Default for Settings {
             locator_effect: LocatorEffect::default(),
             click_effect: ClickEffect::default(),
             cursor_trail: false,
+            trail_length: DEFAULT_TRAIL_LENGTH,
+            trail_width: DEFAULT_TRAIL_WIDTH,
             spinner: false,
             hide_while_typing: false,
             low_power: false,
@@ -181,8 +205,15 @@ pub(crate) fn same_executable(a: &str, b: &str) -> bool {
 }
 
 impl Settings {
-    /// 保留原有全屏例外字段。手工编辑产生冲突时，优先使用“始终隐藏”。
-    fn normalize_app_rules(&mut self) {
+    fn normalize(&mut self) {
+        self.cursor_width = self.cursor_width.clamp(MIN_CURSOR_WIDTH, MAX_CURSOR_WIDTH);
+        self.cursor_opacity = self
+            .cursor_opacity
+            .clamp(MIN_CURSOR_OPACITY, MAX_CURSOR_OPACITY);
+        self.trail_length = self.trail_length.clamp(MIN_TRAIL_LENGTH, MAX_TRAIL_LENGTH);
+        self.trail_width = self.trail_width.clamp(MIN_TRAIL_WIDTH, MAX_TRAIL_WIDTH);
+
+        // 保留原有全屏例外字段。手工编辑产生冲突时，优先使用“始终隐藏”。
         let mut seen = std::collections::HashSet::new();
         for list in [
             &mut self.always_hide_overlay_executables,
@@ -220,6 +251,12 @@ impl Settings {
             profile.cursor_opacity = profile
                 .cursor_opacity
                 .map(|v| v.clamp(MIN_CURSOR_OPACITY, MAX_CURSOR_OPACITY));
+            profile.trail_length = profile
+                .trail_length
+                .map(|v| v.clamp(MIN_TRAIL_LENGTH, MAX_TRAIL_LENGTH));
+            profile.trail_width = profile
+                .trail_width
+                .map(|v| v.clamp(MIN_TRAIL_WIDTH, MAX_TRAIL_WIDTH));
             self.app_profiles.insert(executable.to_owned(), profile);
         }
     }
@@ -237,6 +274,8 @@ impl Settings {
         effective.hover_sound_enabled = p.hover_sound_enabled.unwrap_or(self.hover_sound_enabled);
         effective.click_effect = p.click_effect.unwrap_or(self.click_effect);
         effective.cursor_trail = p.cursor_trail.unwrap_or(self.cursor_trail);
+        effective.trail_length = p.trail_length.unwrap_or(self.trail_length);
+        effective.trail_width = p.trail_width.unwrap_or(self.trail_width);
         effective.spinner = p.spinner.unwrap_or(self.spinner);
         effective.hide_while_typing = p.hide_while_typing.unwrap_or(self.hide_while_typing);
         effective
@@ -284,11 +323,7 @@ impl Settings {
             .ok();
         match contents.and_then(|s| serde_json::from_str::<Settings>(&s).ok()) {
             Some(mut s) => {
-                s.normalize_app_rules();
-                s.cursor_width = s.cursor_width.clamp(MIN_CURSOR_WIDTH, MAX_CURSOR_WIDTH);
-                s.cursor_opacity = s
-                    .cursor_opacity
-                    .clamp(MIN_CURSOR_OPACITY, MAX_CURSOR_OPACITY);
+                s.normalize();
                 s
             }
             None => Settings::default(),
@@ -334,9 +369,48 @@ mod tests {
         assert_eq!(settings.locator_effect, LocatorEffect::Magnify);
         assert_eq!(settings, Settings::default());
         assert_eq!(settings.click_effect, ClickEffect::Off);
+        assert_eq!(settings.trail_length, 180.0);
+        assert_eq!(settings.trail_width, 14.0);
         assert!(!settings.spinner && !settings.cursor_trail && !settings.hide_while_typing);
         assert!(!settings.seasonal && !settings.low_power && settings.collect_stats);
         assert!(settings.app_profiles.is_empty());
+    }
+
+    #[test]
+    fn trail_overrides_inherit_independently_and_survive_disabling() {
+        let mut settings = Settings::default();
+        let mut profile: AppProfile = serde_json::from_str(r#"{"cursor_trail":true}"#).unwrap();
+        settings.set_app_profile("game.exe", profile);
+        let legacy = settings.effective_for("game.exe");
+        assert!(legacy.cursor_trail);
+        assert_eq!(legacy.trail_length, settings.trail_length);
+        assert_eq!(legacy.trail_width, settings.trail_width);
+
+        profile.trail_length = Some(280.0);
+        settings.set_app_profile("game.exe", profile);
+        settings.trail_length = 96.0;
+        settings.trail_width = 20.0;
+        let effective = settings.effective_for("game.exe");
+        assert_eq!(effective.trail_length, 280.0);
+        assert_eq!(effective.trail_width, 20.0);
+
+        profile.trail_length = None;
+        profile.trail_width = Some(10.0);
+        profile.cursor_trail = Some(false);
+        settings.set_app_profile("game.exe", profile);
+        let mut loaded: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(loaded, settings);
+        loaded.cursor_trail = true;
+        let mut restored = loaded.app_profile("game.exe");
+        assert!(!loaded.effective_for("game.exe").cursor_trail);
+        restored.cursor_trail = None;
+        loaded.set_app_profile("game.exe", restored);
+        let effective = loaded.effective_for("game.exe");
+        assert!(effective.cursor_trail);
+        assert_eq!(effective.trail_length, 96.0);
+        assert_eq!(effective.trail_width, 10.0);
+        assert_eq!(loaded.effective_for("other.exe"), loaded);
     }
 
     #[test]
@@ -416,16 +490,26 @@ mod tests {
     #[test]
     fn manually_edited_profile_bounds_are_clamped_and_empty_profiles_are_ignored() {
         let mut settings = Settings {
+            trail_length: 0.0,
+            trail_width: 120.0,
             app_profiles: serde_json::from_str(
-                r#"{"   ": {"spinner":true}, " test.exe ": {"cursor_width":999,"cursor_opacity":0.1}, "empty.exe":{}}"#,
+                r#"{
+                    "   ": {"spinner":true},
+                    " test.exe ": {"cursor_width":999,"cursor_opacity":0.1,"trail_length":999,"trail_width":-1},
+                    "empty.exe":{}
+                }"#,
             ).unwrap(),
             ..Default::default()
         };
-        settings.normalize_app_rules();
+        settings.normalize();
+        assert_eq!(settings.trail_length, super::MIN_TRAIL_LENGTH);
+        assert_eq!(settings.trail_width, super::MAX_TRAIL_WIDTH);
         assert_eq!(settings.app_profiles.len(), 1);
         let effective = settings.effective_for("TEST.exe");
         assert_eq!(effective.cursor_width, super::MAX_CURSOR_WIDTH);
         assert_eq!(effective.cursor_opacity, super::MIN_CURSOR_OPACITY);
+        assert_eq!(effective.trail_length, super::MAX_TRAIL_LENGTH);
+        assert_eq!(effective.trail_width, super::MIN_TRAIL_WIDTH);
     }
 
     #[test]
@@ -481,7 +565,7 @@ mod tests {
             ],
             ..Settings::default()
         };
-        s.normalize_app_rules();
+        s.normalize();
         assert_eq!(s.app_rule("game.exe"), Some(AppCursorRule::AlwaysHide));
         assert_eq!(s.app_rule(""), None);
         assert_eq!(s.app_rules().count(), 2);

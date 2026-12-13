@@ -24,17 +24,15 @@ const LOCATOR_EFFECTS: [(&str, LocatorEffect); 5] = [
     ("白色直箭头", LocatorEffect::Arrow),
 ];
 
-fn section_tops(show_effect: bool, usage_row: bool) -> [f32; 4] {
+fn section_tops(s: &Settings, usage_row: bool) -> [f32; 4] {
     // 点击效果下拉框和四个开关在定位选项后面。
-    let audio = 394.0
-        + DROPDOWN_ROW
-        + ROW_GAP
-        + 4.0 * (34.0 + ROW_GAP)
-        + if show_effect {
-            ROW_GAP + DROPDOWN_ROW
-        } else {
-            0.0
-        };
+    let mut audio = 394.0 + DROPDOWN_ROW + ROW_GAP + 4.0 * (34.0 + ROW_GAP);
+    if s.shake_to_locate {
+        audio += ROW_GAP + DROPDOWN_ROW;
+    }
+    if s.cursor_trail {
+        audio += 2.0 * (ROW_GAP + 52.0);
+    }
     let system = audio + 264.0;
     let medals =
         system + 122.0 + 34.0 + ROW_GAP + if usage_row { ROW_GAP + USAGE_ROW } else { 0.0 };
@@ -301,9 +299,7 @@ fn profile_page(ui: &mut Ui, side: Rect, body: Rect, s: &mut Settings, unlocked:
                 "记录鼠标统计",
                 &mut s.collect_stats,
                 true,
-                Some(
-                    "仅在本机保存汇总数据。关闭后暂停更新，保留历史记录。使用时间与成就仍会累计。",
-                ),
+                Some("仅在本机保存汇总数据。关闭后暂停更新，保留历史记录。使用时间仍会累计。"),
             );
             ui.add_space(8.0);
             profile::draw(ui, unlocked);
@@ -553,7 +549,7 @@ impl SettingsApp {
                 TEXT,
             );
         }
-        let tops = section_tops(s.shake_to_locate, usage_row);
+        let tops = section_tops(s, usage_row);
         let mut area = egui::ScrollArea::vertical()
             .id_source(("settings-scroll", rules))
             .auto_shrink([false, false])
@@ -710,7 +706,7 @@ fn main_sections(
         || hit("惯性追踪 弹簧伸缩 漫画箭头")
         || LOCATOR_EFFECTS.iter().any(|(label, _)| hit(label));
     let click = cursor || hit("点击效果 点击波纹 粒子 特效 ripple particles");
-    let trail = cursor || hit("常驻拖尾 鼠标拖尾 光标拖尾 轨迹 trail");
+    let trail = cursor || hit("常驻拖尾 鼠标拖尾 光标拖尾 轨迹 拖尾长度 拖尾粗细 拖尾宽度 trail");
     let spinner = cursor || hit("转盘效果 转圈 圈数 转速 spinner rpm");
     let typing = cursor || hit("打字时隐藏光标 键盘输入 typing");
     let seasonal = cursor || hit("节日与日期彩蛋 特效 seasonal");
@@ -792,13 +788,39 @@ fn main_sections(
                 Some("按下鼠标时在点击处显示，进入全屏后暂停。"),
             );
         }
-        for (show, title, value, hint) in [
-            (
-                trail,
+        if trail {
+            ui.add_space(ROW_GAP);
+            switch(
+                ui,
                 "常驻拖尾",
                 &mut s.cursor_trail,
-                "光标移动时留下短暂的轨迹。可与晃动定位独立使用。",
-            ),
+                default.cursor_trail,
+                Some("移动时留下逐渐消退的光带。长度和粗细仅影响常驻拖尾。"),
+            );
+            if s.cursor_trail {
+                ui.add_space(ROW_GAP);
+                slider(
+                    ui,
+                    "拖尾长度",
+                    &mut s.trail_length,
+                    default.trail_length,
+                    crate::settings::MIN_TRAIL_LENGTH,
+                    crate::settings::MAX_TRAIL_LENGTH,
+                    false,
+                );
+                ui.add_space(ROW_GAP);
+                slider(
+                    ui,
+                    "拖尾粗细",
+                    &mut s.trail_width,
+                    default.trail_width,
+                    crate::settings::MIN_TRAIL_WIDTH,
+                    crate::settings::MAX_TRAIL_WIDTH,
+                    false,
+                );
+            }
+        }
+        for (show, title, value, hint) in [
             (
                 spinner,
                 "转盘效果",
@@ -1073,7 +1095,10 @@ mod tests {
     fn click_label(ctx: &Context, app: &mut SettingsApp, s: &mut Settings, label: &str) {
         run_frame(ctx, app, s, hamster(), vec![]);
         let out = run_frame(ctx, app, s, hamster(), vec![]);
-        let pos = label_pos(&out, label);
+        click_at(ctx, app, s, label_pos(&out, label));
+    }
+
+    fn click_at(ctx: &Context, app: &mut SettingsApp, s: &mut Settings, pos: Pos2) {
         run_frame(ctx, app, s, hamster(), vec![Event::PointerMoved(pos)]);
         for pressed in [true, false] {
             run_frame(
@@ -1671,18 +1696,24 @@ mod tests {
     }
 
     #[test]
-    fn expanded_locator_keeps_section_links_aligned() {
-        for (width, narrow) in [(570.0, false), (460.0, true)] {
+    fn expanded_cursor_controls_keep_section_links_aligned() {
+        for (width, shake_to_locate, cursor_trail) in [
+            (570.0, true, false),
+            (460.0, true, false),
+            (570.0, true, true),
+            (380.0, false, true),
+        ] {
             let ctx = Context::default();
             setup_style(&ctx);
             let mut app = app();
             let mut s = Settings {
-                shake_to_locate: true,
+                shake_to_locate,
+                cursor_trail,
                 ..Settings::default()
             };
             let out = ctx.run(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1200.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1320.0))),
                     ..Default::default()
                 },
                 |ctx| {
@@ -1691,7 +1722,7 @@ mod tests {
                         .show(ctx, |ui| app.draw_settings(ui, &mut s, hamster()));
                 },
             );
-            let tops = section_tops(true, narrow);
+            let tops = section_tops(&s, width < 550.0);
             for idx in 1..SECTIONS.len() {
                 let title = out.shapes.iter().find_map(|sh| match &sh.shape {
                     egui::Shape::Text(t)
@@ -1708,6 +1739,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn trail_sliders_keep_custom_values_and_reset_independently() {
+        let ctx = Context::default();
+        setup_style(&ctx);
+        let mut app = app();
+        let mut s = Settings {
+            shake_to_locate: true,
+            locator_effect: LocatorEffect::Trail,
+            ..Settings::default()
+        };
+        app.view.main.query = "粗细".into();
+        click_label(&ctx, &mut app, &mut s, "常驻拖尾");
+        let out = run_frame(&ctx, &mut app, &mut s, hamster(), vec![]);
+        let length_y = label_pos(&out, "拖尾长度").y + 10.0;
+        let width_y = label_pos(&out, "拖尾粗细").y + 10.0;
+        click_at(&ctx, &mut app, &mut s, pos2(542.0, length_y));
+        click_at(&ctx, &mut app, &mut s, pos2(370.0, width_y));
+        assert_eq!((s.trail_length, s.trail_width), (500.0, 4.0));
+
+        click_label(&ctx, &mut app, &mut s, "常驻拖尾");
+        let hidden = frame(&ctx, &mut app, &mut s, true, vec![]);
+        assert!(!hidden.iter().any(|t| t == "拖尾长度" || t == "拖尾粗细"));
+        click_label(&ctx, &mut app, &mut s, "常驻拖尾");
+        assert_eq!((s.trail_length, s.trail_width), (500.0, 4.0));
+        click_at(&ctx, &mut app, &mut s, pos2(557.0, length_y));
+        assert_eq!((s.trail_length, s.trail_width), (180.0, 4.0));
+        click_at(&ctx, &mut app, &mut s, pos2(557.0, width_y));
+        assert_eq!((s.trail_length, s.trail_width), (180.0, 14.0));
+        assert!(s.shake_to_locate && s.locator_effect == LocatorEffect::Trail);
     }
 
     #[test]

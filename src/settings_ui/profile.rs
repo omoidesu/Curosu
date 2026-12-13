@@ -1,6 +1,6 @@
 //! 个人统计。窗口只消费内存快照，悬停查看明细不需要重新读取磁盘。
 use super::controls::*;
-use crate::overlay::{Medal, Medals};
+use crate::overlay::Medals;
 use crate::stats::{self, Snapshot, Totals, COLS, ROWS};
 use egui::{pos2, vec2, Align2, Color32, Rect, Sense, Stroke, Ui};
 
@@ -32,37 +32,24 @@ fn play_time(ui: &mut Ui, unlocked: Medals) {
     let r = form_row(ui, 78.0);
     let painter = ui.painter();
     painter.rect_filled(r, 6.0, SIDE);
-    let center = r.right_center() - vec2(40.0, 0.0);
-    let count = Medal::ALL.iter().filter(|&&m| unlocked.contains(m)).count();
-    // 与设置面板一致，第一枚奖章解锁前不显示成就或总数。
+    // 只展示已经获得的奖章，避免通过进度或占位符透露隐藏成就。
+    let count = unlocked.unlocked_count();
     if count != 0 {
-        let angle = std::f32::consts::TAU / Medal::ALL.len() as f32;
-        for i in 0..Medal::ALL.len() {
-            let points = (0..=4)
-                .map(|j| {
-                    let t =
-                        (i as f32 + 0.08 + j as f32 * 0.21) * angle - std::f32::consts::FRAC_PI_2;
-                    center + egui::Vec2::angled(t) * 26.0
-                })
-                .collect();
-            let color = if i < count { PINK } else { BG };
-            painter.add(egui::Shape::line(points, Stroke::new(4.0_f32, color)));
-        }
         text_at(
             ui,
-            center,
-            Align2::CENTER_CENTER,
-            &format!("{count}/{}", Medal::ALL.len()),
-            14.0,
-            TEXT,
+            r.right_top() + vec2(-12.0, 20.0),
+            Align2::RIGHT_CENTER,
+            "已解锁成就",
+            13.0,
+            MUTED,
         );
         text_at(
             ui,
-            center - vec2(37.0, 0.0),
+            r.right_top() + vec2(-12.0, 49.0),
             Align2::RIGHT_CENTER,
-            "成就",
-            13.0,
-            LABEL,
+            &format!("{count} 枚"),
+            24.0,
+            PINK,
         );
     }
     let duration = crate::usage::display(crate::usage::total());
@@ -340,6 +327,7 @@ fn heatmap(ui: &mut Ui, data: &Snapshot) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlay::Medal;
     use egui::{Event, PointerButton, Pos2, RawInput};
 
     #[test]
@@ -382,7 +370,9 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             let labels = run(vec![], Medals::default());
-            assert!(!labels.iter().any(|(name, _)| name.contains("成就")));
+            assert!(!labels
+                .iter()
+                .any(|(name, _)| name.contains("成就") || name.ends_with(" 枚")));
             assert!(labels.iter().any(|(name, _)| name == "点击热力图"));
             let pos = labels.iter().find(|(name, _)| name == "距离").unwrap().1;
             let unlocked = Medals::for_test(&[Medal::Rhythm]);
@@ -399,10 +389,18 @@ mod tests {
                 );
             }
             let labels = run(vec![], unlocked);
-            assert!(labels.iter().any(|(name, _)| name == "1/20"));
             assert!(labels
                 .iter()
                 .any(|(name, _)| name.starts_with("合计") && name.ends_with("px")));
+            for count in [1, 2, Medal::ALL.len()] {
+                let labels = run(vec![], Medals::for_test(&Medal::ALL[..count]));
+                let summary: Vec<_> = labels
+                    .iter()
+                    .filter(|(_, p)| p.y < 78.0 && p.x > width / 2.0)
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                assert_eq!(summary, ["已解锁成就", &format!("{count} 枚")]);
+            }
         }
     }
 }

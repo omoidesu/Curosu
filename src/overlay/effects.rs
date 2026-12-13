@@ -35,7 +35,7 @@ impl Effects {
         if settings.cursor_trail && !locating {
             self.trail
                 .get_or_insert_default()
-                .update(cursor, pos, now, dpi, low_power);
+                .update(cursor, pos, now, dpi, settings);
         } else {
             self.trail = None;
         }

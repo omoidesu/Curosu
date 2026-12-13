@@ -1,7 +1,10 @@
 //! 前台程序的独立设置。选项明确区分继承和固定为当前值，修改即生效。
 
 use super::*;
-use crate::settings::{MAX_CURSOR_OPACITY, MAX_CURSOR_WIDTH, MIN_CURSOR_OPACITY, MIN_CURSOR_WIDTH};
+use crate::settings::{
+    MAX_CURSOR_OPACITY, MAX_CURSOR_WIDTH, MAX_TRAIL_LENGTH, MAX_TRAIL_WIDTH, MIN_CURSOR_OPACITY,
+    MIN_CURSOR_WIDTH, MIN_TRAIL_LENGTH, MIN_TRAIL_WIDTH,
+};
 
 fn choice<T: Copy + Eq>(
     ui: &mut Ui,
@@ -36,19 +39,19 @@ fn choice<T: Copy + Eq>(
     ui.add_space(3.0);
 }
 
-fn size_control(ui: &mut Ui, title: &str, value: &mut Option<f64>, global: f64, percent: bool) {
-    let (min, max, display) = if percent {
-        (
-            MIN_CURSOR_OPACITY,
-            MAX_CURSOR_OPACITY,
-            format!("{:.0}%", global * 100.0),
-        )
+fn size_control(
+    ui: &mut Ui,
+    title: &str,
+    value: &mut Option<f64>,
+    global: f64,
+    min: f64,
+    max: f64,
+    percent: bool,
+) {
+    let display = if percent {
+        format!("{:.0}%", global * 100.0)
     } else {
-        (
-            MIN_CURSOR_WIDTH,
-            MAX_CURSOR_WIDTH,
-            format!("{global:.0} px"),
-        )
+        format!("{global:.0} px")
     };
     let caption = format!("自定义{title} · 全局 {display}");
     let mut enabled = value.is_some();
@@ -85,12 +88,22 @@ pub(super) fn editor(ui: &mut Ui, s: &Settings, rule: Option<AppCursorRule>, p: 
         13.5,
         MUTED,
     );
-    size_control(ui, "光标大小", &mut p.cursor_width, s.cursor_width, false);
+    size_control(
+        ui,
+        "光标大小",
+        &mut p.cursor_width,
+        s.cursor_width,
+        MIN_CURSOR_WIDTH,
+        MAX_CURSOR_WIDTH,
+        false,
+    );
     size_control(
         ui,
         "不透明度",
         &mut p.cursor_opacity,
         s.cursor_opacity,
+        MIN_CURSOR_OPACITY,
+        MAX_CURSOR_OPACITY,
         true,
     );
     choice(
@@ -100,8 +113,29 @@ pub(super) fn editor(ui: &mut Ui, s: &Settings, rule: Option<AppCursorRule>, p: 
         s.click_effect,
         &layout::CLICK_EFFECTS,
     );
+    let toggles = &[("开启", true), ("关闭", false)];
+    choice(ui, "常驻拖尾", &mut p.cursor_trail, s.cursor_trail, toggles);
+    if p.cursor_trail.unwrap_or(s.cursor_trail) {
+        size_control(
+            ui,
+            "拖尾长度",
+            &mut p.trail_length,
+            s.trail_length,
+            MIN_TRAIL_LENGTH,
+            MAX_TRAIL_LENGTH,
+            false,
+        );
+        size_control(
+            ui,
+            "拖尾粗细",
+            &mut p.trail_width,
+            s.trail_width,
+            MIN_TRAIL_WIDTH,
+            MAX_TRAIL_WIDTH,
+            false,
+        );
+    }
     for (caption, value, global) in [
-        ("常驻拖尾", &mut p.cursor_trail, s.cursor_trail),
         ("转盘效果", &mut p.spinner, s.spinner),
         (
             "打字时隐藏光标",
@@ -115,13 +149,7 @@ pub(super) fn editor(ui: &mut Ui, s: &Settings, rule: Option<AppCursorRule>, p: 
             s.hover_sound_enabled,
         ),
     ] {
-        choice(
-            ui,
-            caption,
-            value,
-            global,
-            &[("开启", true), ("关闭", false)],
-        );
+        choice(ui, caption, value, global, toggles);
     }
     if *p != AppProfile::default() {
         let reset = row(ui, 36.0);
