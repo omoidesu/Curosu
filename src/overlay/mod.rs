@@ -16,11 +16,11 @@ mod typing;
 
 use crate::audio::TapPlayer;
 use crate::log::log;
-use crate::settings::{AnimationStyle, AppCursorRule, Settings};
+use crate::settings::{AppCursorRule, Settings};
 use crate::system_cursor;
 use achievement::Achievements;
 pub(crate) use achievement::{Medal, Medals};
-use anim::{CursorAnim, CursorGeometry};
+use anim::{CursorAnim, CursorGeometry, DragOrigin};
 use follow_timer::FollowTimer;
 use render::{decode_png, Compositor, CursorTextures};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -168,7 +168,7 @@ struct Overlay {
     force_topmost: bool,
     dpi_scale: f64,
     dpi_monitor: HMONITOR,
-    down_start: (f64, f64),
+    drag_origin: DragOrigin,
     last_cursor_handle: *mut core::ffi::c_void,
     baseline_normal_handle: *mut core::ffi::c_void,
     was_hovering: bool,
@@ -425,7 +425,7 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
             force_topmost: true,
             dpi_scale: 1.0,
             dpi_monitor: std::ptr::null_mut(),
-            down_start: (0.0, 0.0),
+            drag_origin: DragOrigin::new((0, 0)),
             last_cursor_handle: std::ptr::null_mut(),
             baseline_normal_handle: std::ptr::null_mut(),
             was_hovering: false,
@@ -593,19 +593,14 @@ impl Overlay {
             self.typing.reset();
         }
         self.update_mouse_state(&mut presses, held, now);
-        let (dx, dy) = (cx as f64 - self.down_start.0, cy as f64 - self.down_start.1);
         let previous_anim = self.anim;
-        self.anim
-            .update(dt, dx / self.dpi_scale, dy / self.dpi_scale);
-        // lazer Update: float the rotation origin once distance exceeds 60 logical units.
-        if self.anim.mouse_down
-            && self.anim.style() == AnimationStyle::Lazer
-            && dx.hypot(dy) > 60.0 * self.dpi_scale
-        {
-            let amount = (0.04 / (dt * 1000.0)).clamp(0.0, 1.0);
-            self.down_start.0 += dx * amount;
-            self.down_start.1 += dy * amount;
-        }
+        self.drag_origin.update(
+            &mut self.anim,
+            dt,
+            (cx, cy),
+            self.dpi_scale,
+            self.geom.cursor_width,
+        );
         let locating = self.locator.update(
             self.active.shake_to_locate && !self.foreground_fullscreen && !self.anim.mouse_down,
             (cx, cy),
@@ -884,7 +879,6 @@ impl Overlay {
             self.force_topmost = true;
         }
 
-        self.update_drag();
         self.update_hover();
     }
 
@@ -898,8 +892,7 @@ impl Overlay {
             self.achievements.begin(position, self.dpi_scale, measure);
         }
         self.anim.begin_press(self.active.animation_style);
-        let (cx, cy) = position;
-        self.down_start = (cx as f64, cy as f64);
+        self.drag_origin = DragOrigin::new(position);
         self.force_topmost = true;
         self.play_tap(1.0);
     }
@@ -909,21 +902,6 @@ impl Overlay {
         self.anim.end_press();
         self.play_tap(0.8);
         self.force_topmost = true;
-    }
-
-    fn update_drag(&mut self) {
-        if self.anim.mouse_down && !self.anim.drag_active {
-            let (cx, cy) = hook::cursor_pos();
-            let dx = cx as f64 - self.down_start.0;
-            let dy = cy as f64 - self.down_start.1;
-            let threshold = match self.anim.style() {
-                AnimationStyle::Lazer => 80.0,
-                AnimationStyle::Classic => self.geom.cursor_width,
-            } * self.dpi_scale;
-            if (dx * dx + dy * dy) > threshold * threshold {
-                self.anim.drag_active = true;
-            }
-        }
     }
 
     fn update_hover(&mut self) {
@@ -1606,7 +1584,8 @@ mod shell_cursor_tests {
 
 #[cfg(test)]
 mod mouse_input_tests {
-    use super::{mouse_button_actions, AnimationStyle, CursorAnim};
+    use super::{mouse_button_actions, CursorAnim};
+    use crate::settings::AnimationStyle;
 
     fn frame(anim: &mut CursorAnim, press_event: bool, held: bool) {
         let (begin, end) = mouse_button_actions(anim.mouse_down, press_event, held);

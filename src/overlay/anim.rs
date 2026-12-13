@@ -16,6 +16,12 @@ const SETTLE_VELOCITY_EPSILON: f64 = 0.01;
 // Rotation behaviour adapted from ppy/osu and ppy/osu-framework (MIT).
 // Copyright (c) ppy Pty Ltd <contact@ppy.sh>. See THIRD_PARTY_NOTICES.md.
 const DRAG_DURATION: f64 = 0.120;
+const LAZER_DRAG_THRESHOLD: f64 = 80.0;
+const LAZER_ORIGIN_RADIUS: f64 = 60.0;
+// 以 60 Hz 屏幕、双线程 Limit2x 的 240 Hz 逻辑更新作为固定参照。
+// 只换算旋转中心的位移，不改变桌面绘制频率。
+const LAZER_REFERENCE_HZ: f64 = 240.0;
+const LAZER_ORIGIN_STEP: f64 = 0.04 / (1000.0 / LAZER_REFERENCE_HZ);
 const CLASSIC_DRAG_FOLLOW_RATE: f64 = 16.0;
 const CLASSIC_SPIN_DURATION: f64 = 0.5;
 const CLASSIC_SPIN_ANGLE: f64 = 3.0 * 360.0;
@@ -65,6 +71,69 @@ pub fn normalize_angle(degrees: f64) -> f64 {
 /// 拖动时的目标角度。
 pub fn drag_angle(dx: f64, dy: f64) -> f64 {
     (-dx).atan2(dy).to_degrees() + POINTER_ANGLE
+}
+
+/// 按下点固定用于启动拖动，浮动中心只影响箭头朝向。两者都用屏幕物理坐标。
+pub(super) struct DragOrigin {
+    pressed_at: (f64, f64),
+    center: (f64, f64),
+    last_position: (i32, i32),
+    offset_at_move: (f64, f64),
+}
+
+impl DragOrigin {
+    pub(super) fn new(position: (i32, i32)) -> Self {
+        let pressed_at = (f64::from(position.0), f64::from(position.1));
+        Self {
+            pressed_at,
+            center: pressed_at,
+            last_position: position,
+            offset_at_move: (0.0, 0.0),
+        }
+    }
+
+    pub(super) fn update(
+        &mut self,
+        anim: &mut CursorAnim,
+        dt: f64,
+        position: (i32, i32),
+        dpi: f64,
+        cursor_width: f64,
+    ) {
+        if !anim.mouse_down {
+            anim.update(dt, 0.0, 0.0);
+            return;
+        }
+        let (x, y) = (f64::from(position.0), f64::from(position.1));
+        if !anim.drag_active {
+            let threshold = match anim.style() {
+                AnimationStyle::Lazer => LAZER_DRAG_THRESHOLD,
+                AnimationStyle::Classic => cursor_width,
+            };
+            // 慢拖时中心也在追赶，不能让它把启动门槛一起往前推。
+            anim.drag_active =
+                (x - self.pressed_at.0).hypot(y - self.pressed_at.1) > threshold * dpi;
+        }
+        let (dx, dy) = (x - self.center.0, y - self.center.1);
+        // 对应 OnMouseMove。停住时继续上次的 120 ms 转向，不随中心漂移反复重启。
+        if position != self.last_position {
+            self.last_position = position;
+            self.offset_at_move = (dx, dy);
+        }
+        anim.update(dt, self.offset_at_move.0, self.offset_at_move.1);
+
+        if anim.style() == AnimationStyle::Lazer {
+            let distance = dx.hypot(dy);
+            let radius = LAZER_ORIGIN_RADIUS * dpi;
+            if distance > radius {
+                // 将参考步长按实际经过时间复合，避免低帧率下追赶变慢或越过停止半径。
+                let follow = 1.0 - (1.0 - LAZER_ORIGIN_STEP).powf(dt * LAZER_REFERENCE_HZ);
+                let amount = follow.min(1.0 - radius / distance);
+                self.center.0 += dx * amount;
+                self.center.1 += dy * amount;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -363,7 +432,78 @@ impl CursorAnim {
 
 #[cfg(test)]
 mod tests {
-    use super::{AnimationStyle, CursorAnim};
+    use super::{AnimationStyle, CursorAnim, DragOrigin};
+
+    #[test]
+    fn slow_circles_aim_back_along_the_path_at_both_timer_intervals() {
+        for direction in [-1.0, 1.0] {
+            let mut angles = Vec::new();
+            for (dt, steps) in [(0.010, 400), (0.016, 250), (1.0 / 240.0, 960)] {
+                let mut anim = CursorAnim::default();
+                let mut origin = DragOrigin::new((0, 0));
+                anim.begin_press(AnimationStyle::Lazer);
+                for i in 0..=3 * steps {
+                    let t = direction * std::f64::consts::TAU * i as f64 / steps as f64;
+                    let pos = (
+                        (120.0 * t.cos()).round() as i32,
+                        (120.0 * t.sin()).round() as i32,
+                    );
+                    origin.update(&mut anim, dt, pos, 1.0, 30.0);
+                }
+                // 光标在圆的最右端。顺时针时参考点应落在左上方，逆时针时在左下方。
+                assert!(origin.center.0 > 60.0 && origin.center.1 * direction < -40.0);
+                let inward = super::drag_angle(120.0, 0.0);
+                let angle = direction * super::normalize_angle(anim.angle - inward);
+                assert!((50.0..60.0).contains(&angle), "dt={dt}, angle={angle}");
+                angles.push(angle);
+            }
+            assert!((angles[0] - angles[1]).abs() < 2.0, "{angles:?}");
+            assert!((angles[0] - angles[2]).abs() < 2.0, "{angles:?}");
+        }
+    }
+
+    #[test]
+    fn slow_drag_starts_from_press_and_settles_without_restarting_rotation() {
+        for scale in [1, 2] {
+            let mut anim = CursorAnim::default();
+            let mut origin = DragOrigin::new((-500, 70));
+            anim.begin_press(AnimationStyle::Lazer);
+            let pos = |x| (-500 + x * scale, 70);
+            for x in 1..=80 {
+                origin.update(&mut anim, 0.05, pos(x), scale as f64, 30.0);
+                assert!(!anim.drag_active);
+                if x <= 60 {
+                    assert_eq!(origin.center, (-500.0, 70.0));
+                }
+            }
+            assert!(origin.center.0 > -500.0);
+            origin.update(&mut anim, 0.01, pos(81), scale as f64, 30.0);
+            assert!(anim.drag_active);
+            for _ in 0..12 {
+                origin.update(&mut anim, 0.01, pos(240), scale as f64, 30.0);
+            }
+            assert!((anim.angle - super::drag_angle(1.0, 0.0)).abs() < 1e-8);
+            for _ in 0..100 {
+                origin.update(&mut anim, 0.016, pos(240), scale as f64, 30.0);
+            }
+            assert!((origin.center.0 - f64::from(pos(180).0)).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn classic_drag_keeps_the_original_center_and_width_threshold() {
+        let mut anim = CursorAnim::default();
+        let mut origin = DragOrigin::new((100, 20));
+        anim.begin_press(AnimationStyle::Classic);
+        origin.update(&mut anim, 0.01, (160, 20), 2.0, 30.0);
+        assert!(!anim.drag_active);
+        origin.update(&mut anim, 0.01, (161, 20), 2.0, 30.0);
+        assert!(anim.drag_active);
+        for _ in 0..100 {
+            origin.update(&mut anim, 0.016, (600, 120), 2.0, 30.0);
+        }
+        assert_eq!(origin.center, (100.0, 20.0));
+    }
 
     #[test]
     fn classic_drag_accumulates_rotation_then_spins_three_turns() {
