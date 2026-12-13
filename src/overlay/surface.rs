@@ -104,3 +104,9 @@ pub(super) fn over(pixel: &mut u32, rgb: u32, opacity: f32) {
     let dest = premultiply(*pixel & 0x00ffffff, 255 - alpha) & 0x00ffffff;
     *pixel = premultiply(rgb, alpha) + dest + (dest_alpha << 24);
 }
+
+pub(super) struct Raster<'a> {
+    pub(super) buf: &'a mut [u32],
+    pub(super) w: i32,
+    pub(super) h: i32,
+}

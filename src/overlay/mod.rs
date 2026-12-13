@@ -4,11 +4,15 @@
 mod achievement;
 mod achievement_popup;
 pub mod anim;
+mod effects;
 mod follow_timer;
 pub mod hook;
+mod label;
 mod locator;
 pub mod render;
+mod spinner;
 mod surface;
+mod typing;
 
 use crate::audio::TapPlayer;
 use crate::log::log;
@@ -70,6 +74,7 @@ const MSG_FOLLOW_CURSOR: u32 = WM_APP + 10;
 
 const FRAME_TIMER: usize = 1;
 const FRAME_MS: u32 = 10;
+const LOW_POWER_FRAME_MS: u32 = 16;
 const USAGE_TIMER: usize = 2;
 const INPUT_DESKTOP_CHECK_INTERVAL_S: f64 = 0.25;
 const FOREGROUND_CHECK_INTERVAL_S: f64 = 0.25;
@@ -82,16 +87,68 @@ struct CursorPlacement {
     margin: i32,
 }
 
+/// 精度请求与计时器一起管理，低功耗模式不再要求系统维持 1ms 时钟。
+struct FrameTimer {
+    hwnd: HWND,
+    high_resolution: bool,
+}
+
+impl FrameTimer {
+    fn new(hwnd: HWND, low_power: bool) -> Option<Self> {
+        let mut timer = Self {
+            hwnd,
+            high_resolution: false,
+        };
+        timer.schedule(low_power).then_some(timer)
+    }
+
+    fn schedule(&mut self, low_power: bool) -> bool {
+        let interval = if low_power {
+            LOW_POWER_FRAME_MS
+        } else {
+            FRAME_MS
+        };
+        unsafe {
+            // 同一窗口和 ID 会重设原有计时器，无需先停掉光标跟随。
+            if SetTimer(self.hwnd, FRAME_TIMER, interval, None) == 0 {
+                log("overlay: cannot schedule frame timer");
+                return false;
+            }
+            if low_power && self.high_resolution {
+                timeEndPeriod(1);
+                self.high_resolution = false;
+            } else if !low_power && !self.high_resolution {
+                self.high_resolution = timeBeginPeriod(1) == 0;
+            }
+            true
+        }
+    }
+}
+
+impl Drop for FrameTimer {
+    fn drop(&mut self) {
+        unsafe {
+            KillTimer(self.hwnd, FRAME_TIMER);
+            if self.high_resolution {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 struct Overlay {
     hwnd: HWND,
     follow_timer: Option<FollowTimer>,
     compositor: Compositor,
     textures: CursorTextures,
     geom: CursorGeometry,
-    cursor_opacity: f64,
-    animation_style: AnimationStyle,
+    active: Settings,
+    active_exe: String,
+    timer: FrameTimer,
+    typing: typing::Typing,
+    effects: effects::Effects,
+    spinner: spinner::Spinner,
     anim: CursorAnim,
-    shake_to_locate: bool,
     locator: locator::Locator,
     foreground_fullscreen: bool,
     achievements: Achievements,
@@ -140,6 +197,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             }
             WM_TIMER if wparam == USAGE_TIMER => {
                 crate::usage::save();
+                crate::stats::save();
                 return 0;
             }
             WM_TIMER if wparam == FRAME_TIMER => {
@@ -164,7 +222,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             }
             WM_DISPLAYCHANGE => {
                 if let Some(o) = overlay_ptr() {
-                    (*o).locator.reset();
+                    (*o).pause_gestures();
                     (*o).dpi_monitor = std::ptr::null_mut();
                     (*o).frame_ready = false;
                 }
@@ -248,6 +306,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 if wparam != 0 {
                     system_cursor::restore_force();
                     crate::usage::save();
+                    crate::stats::save();
                     PostQuitMessage(0);
                 } else if let Some(o) = overlay_ptr() {
                     // 取消关机后，前台应用可能已变化。
@@ -299,16 +358,8 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
         };
         RegisterClassW(&wc);
 
-        let (geom, cursor_opacity, animation_style, shake_to_locate, locator_effect) = {
-            let s = settings.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                anim::geometry_for_width(s.cursor_width),
-                s.cursor_opacity,
-                s.animation_style,
-                s.shake_to_locate,
-                s.locator_effect,
-            )
-        };
+        let active = settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let geom = anim::geometry_for_width(active.cursor_width);
         let win_w = geom.window_size.ceil() as i32;
         let win_h = geom.window_size.ceil() as i32;
 
@@ -340,17 +391,23 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
             return;
         };
 
+        let Some(timer) = FrameTimer::new(hwnd, active.low_power) else {
+            return;
+        };
         let mut overlay = Box::new(Overlay {
             hwnd,
             follow_timer: FollowTimer::start(hwnd, MSG_FOLLOW_CURSOR),
             compositor,
             textures,
             geom,
-            cursor_opacity,
-            animation_style,
+            timer,
+            locator: locator::Locator::new(active.locator_effect),
+            active,
+            active_exe: String::new(),
+            typing: typing::Typing::default(),
+            effects: effects::Effects::default(),
+            spinner: spinner::Spinner::default(),
             anim: CursorAnim::default(),
-            shake_to_locate,
-            locator: locator::Locator::new(locator_effect),
             foreground_fullscreen: false,
             achievements: Achievements::load(),
             settings,
@@ -386,15 +443,6 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
             health_pos: (i32::MIN, i32::MIN),
         });
 
-        // 窗口定时器维护动画、手势及原有的位置更新回退。
-        let timer_resolution_requested = timeBeginPeriod(1) == 0;
-        if SetTimer(hwnd, FRAME_TIMER, FRAME_MS, None) == 0 {
-            log("overlay: frame timer failed");
-            if timer_resolution_requested {
-                timeEndPeriod(1);
-            }
-            return;
-        }
         SetTimer(hwnd, USAGE_TIMER, 60_000, None);
 
         // 共享指针给 WndProc（存为 usize 以满足 Send）
@@ -420,11 +468,7 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
 
         // 清理
         drop(overlay.follow_timer.take());
-        KillTimer(hwnd, FRAME_TIMER);
         KillTimer(hwnd, USAGE_TIMER);
-        if timer_resolution_requested {
-            timeEndPeriod(1);
-        }
         crate::settings_ui::quit(); // 通知设置线程退出
         hook::uninstall();
         system_cursor::restore_force();
@@ -439,8 +483,17 @@ pub fn run(settings: Arc<Mutex<Settings>>, tap: TapPlayer, hover: TapPlayer) {
 impl Overlay {
     fn pause_gestures(&mut self) {
         hook::clear_taps();
+        hook::take_presses();
         self.achievements.cancel_tracking();
         self.locator.reset();
+        self.typing.reset();
+        self.reset_effects();
+    }
+
+    fn reset_effects(&mut self) {
+        self.effects.reset();
+        self.spinner.reset();
+        crate::stats::pause();
     }
 
     fn cursor_visible(&self) -> bool {
@@ -451,9 +504,13 @@ impl Overlay {
             && !self.suspended_for_taskbar_preview
     }
 
+    fn can_follow_cursor(&self) -> bool {
+        !self.active.low_power && self.cursor_visible() && self.placement.is_some()
+    }
+
     fn sync_follow_timer(&self) {
         if let Some(timer) = &self.follow_timer {
-            timer.set_active(self.cursor_visible() && self.placement.is_some());
+            timer.set_active(self.can_follow_cursor());
         }
     }
 
@@ -508,13 +565,38 @@ impl Overlay {
         }
         // 按光标所在显示器实时求 DPI（修复跨显示器/事件丢失时的右下偏移）。
         self.update_dpi();
-        self.update_mouse_state();
         // 钩子健康监测：超时无回调且光标在动 → 自动重装。
         self.check_hook_health(now);
         let (cx, cy) = hook::cursor_pos();
+        let held = any_mouse_button_pressed();
+        let mut presses = hook::take_presses();
+        if self.active.hide_while_typing
+            && !self.foreground_fullscreen
+            && !held
+            && presses.positions().is_empty()
+            && !self.anim.mouse_down
+        {
+            if self.typing.update((cx, cy), hook::event_count()) {
+                // 隐藏时暂停高频跟随，鼠标唤醒后由下一次绘制重建位置。
+                self.placement = None;
+                self.frame_ready = false;
+                if unsafe { IsWindowVisible(self.hwnd) } != 0 {
+                    self.reset_effects();
+                    self.locator.reset();
+                    self.achievements.cancel_tracking();
+                    self.anim = CursorAnim::default();
+                    unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+                }
+                return;
+            }
+        } else {
+            self.typing.reset();
+        }
+        self.update_mouse_state(&mut presses, held, now);
         let (dx, dy) = (cx as f64 - self.down_start.0, cy as f64 - self.down_start.1);
         let previous_anim = self.anim;
-        self.anim.update(dt, dx / self.dpi_scale, dy / self.dpi_scale);
+        self.anim
+            .update(dt, dx / self.dpi_scale, dy / self.dpi_scale);
         // lazer Update: float the rotation origin once distance exceeds 60 logical units.
         if self.anim.mouse_down
             && self.anim.style() == AnimationStyle::Lazer
@@ -525,7 +607,7 @@ impl Overlay {
             self.down_start.1 += dy * amount;
         }
         let locating = self.locator.update(
-            self.shake_to_locate && !self.foreground_fullscreen && !self.anim.mouse_down,
+            self.active.shake_to_locate && !self.foreground_fullscreen && !self.anim.mouse_down,
             (cx, cy),
             self.dpi_scale,
             now,
@@ -540,9 +622,22 @@ impl Overlay {
         );
         // 定位效果结束后再展示奖章，避免遮住用户正在寻找的光标。
         let visible = self.locator.is_showing();
+        if !self.foreground_fullscreen {
+            self.effects.update(
+                self.hwnd,
+                now,
+                (cx, cy),
+                presses.positions(),
+                self.dpi_scale,
+                &self.active,
+                visible,
+            );
+        }
         let rapid_shake = visible && self.locator.rapid_shake_completed();
-        self.achievements.motion((cx, cy), self.dpi_scale, now, rapid_shake);
-        self.achievements.finish_return(self.anim.is_idle() && !visible, (cx, cy));
+        self.achievements
+            .motion((cx, cy), self.dpi_scale, now, rapid_shake);
+        self.achievements
+            .finish_return(self.anim.is_idle() && !visible, (cx, cy));
     }
 
     /// UAC 默认切换到 Winlogon 安全桌面；普通进程不能访问该桌面，覆盖层也
@@ -586,15 +681,23 @@ impl Overlay {
     /// 启动、重新启用或换回普通桌面时，系统光标已还原，需要重新应用当前规则。
     fn update_foreground_state(&mut self, now: f64, reapply: bool) {
         let foreground = unsafe { GetForegroundWindow() };
-        if !foreground.is_null() && foreground != self.last_foreground {
+        if foreground != self.last_foreground {
             self.force_topmost = true;
+            self.typing.reset();
         } else if !reapply && now - self.last_foreground_check_s < FOREGROUND_CHECK_INTERVAL_S {
             return;
         }
         self.last_foreground = foreground;
         self.last_foreground_check_s = now;
 
-        let (suspend, fullscreen) = unsafe { foreground_policy(foreground, &self.settings) };
+        let (suspend, fullscreen, executable) =
+            unsafe { foreground_policy(foreground, &self.settings) };
+        if !crate::settings::same_executable(&self.active_exe, &executable) {
+            self.active_exe = executable;
+            self.achievements.cancel_press();
+            self.reset_effects();
+            self.apply_profile();
+        }
         if self.foreground_fullscreen != fullscreen {
             self.pause_gestures();
             self.foreground_fullscreen = fullscreen;
@@ -613,7 +716,7 @@ impl Overlay {
         } else {
             log("foreground application: restoring cursor overlay");
             // 暂停期间鼠标钩子仍在工作，不能在切回桌面时重放游戏中的点击。
-            hook::take_press();
+            hook::take_presses();
             hook::clear_taps();
             if system_cursor::install() {
                 hook::init_position();
@@ -697,6 +800,8 @@ impl Overlay {
             );
             if !mon.is_null() && mon != self.dpi_monitor {
                 self.locator.reset();
+                self.achievements.cancel_press();
+                self.reset_effects();
                 let mut dx: u32 = 96;
                 let mut dy: u32 = 96;
                 if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 {
@@ -734,24 +839,38 @@ impl Overlay {
         }
     }
 
-    fn update_mouse_state(&mut self) {
+    fn update_mouse_state(&mut self, presses: &mut hook::Presses, held: bool, now: f64) {
         for time_ms in hook::take_taps() {
             self.achievements.tap(time_ms);
         }
         // 钩子只提供快速点击及按下坐标；真实按键状态始终参与校正，
         // 避免丢失 MouseUp / 钩子静默失效 / 暂停恢复后永久保持按下。
-        let press_event = hook::take_press();
-        let held = any_mouse_button_pressed();
-        let (begin, end) = mouse_button_actions(self.anim.mouse_down, press_event, held);
-        if begin {
-            let position = if press_event {
-                hook::press_pos()
-            } else {
-                hook::cursor_pos()
-            };
+        let detected = !presses.positions().is_empty();
+        let (begin, end) = mouse_button_actions(self.anim.mouse_down, detected, held);
+        if begin && !detected {
+            presses.push(hook::cursor_pos());
+        }
+        if let Some(&position) = presses.positions().last() {
             self.begin_press(position);
         }
-        self.achievements.sample(hook::cursor_pos(), self.dpi_scale);
+        let reading = self.achievements.sample(hook::cursor_pos(), self.dpi_scale);
+        if !self.foreground_fullscreen {
+            if self.active.collect_stats {
+                crate::stats::sample(hook::cursor_pos(), presses.positions());
+                if let Some(spin) = reading.filter(|s| s.new_lap) {
+                    crate::stats::spin(1, spin.rpm);
+                }
+            }
+            if self.active.spinner {
+                self.spinner.update(
+                    self.hwnd,
+                    now,
+                    reading,
+                    self.dpi_scale,
+                    self.active.low_power,
+                );
+            }
+        }
         if end {
             self.end_press();
         }
@@ -774,9 +893,11 @@ impl Overlay {
             return;
         }
         if !self.anim.mouse_down {
-            self.achievements.begin(position, self.dpi_scale);
+            let measure =
+                !self.foreground_fullscreen && (self.active.spinner || self.active.collect_stats);
+            self.achievements.begin(position, self.dpi_scale, measure);
         }
-        self.anim.begin_press(self.animation_style);
+        self.anim.begin_press(self.active.animation_style);
         let (cx, cy) = position;
         self.down_start = (cx as f64, cy as f64);
         self.force_topmost = true;
@@ -829,10 +950,7 @@ impl Overlay {
         let resize_angle = self.resize_cursor_angle(info.hCursor, info.ptScreenPos.x, info.ptScreenPos.y);
         self.anim.resize_angle = resize_angle;
 
-        let resize_prompt_mode = {
-            let g = self.settings.lock().unwrap_or_else(|e| e.into_inner());
-            g.hover_sound_as_resize_prompt
-        };
+        let resize_prompt_mode = self.active.hover_sound_as_resize_prompt;
         if resize_prompt_mode {
             let resize = resize_angle.is_some();
             if resize && !self.was_resize_prompt && !self.anim.mouse_down {
@@ -948,7 +1066,7 @@ impl Overlay {
     }
 
     fn play_tap(&self, base_freq: f64) {
-        let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let settings = &self.active;
         if !settings.tap_sound_enabled || settings.tap_sound_volume <= 0.0 {
             return;
         }
@@ -959,7 +1077,7 @@ impl Overlay {
     }
 
     fn play_hover(&mut self) {
-        let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let settings = &self.active;
         if !settings.hover_sound_enabled || settings.hover_sound_volume <= 0.0 {
             return;
         }
@@ -983,7 +1101,7 @@ impl Overlay {
     }
 
     fn follow_cursor(&mut self) {
-        if !self.cursor_visible() || self.placement.is_none() {
+        if !self.can_follow_cursor() {
             return;
         }
         if let Some(cursor) = hook::system_cursor_pos() {
@@ -1048,7 +1166,7 @@ impl Overlay {
                 &pgeom,
                 &self.anim,
                 &self.textures,
-                self.cursor_opacity,
+                self.active.cursor_opacity,
             );
         }
 
@@ -1057,7 +1175,7 @@ impl Overlay {
         if redraw {
             let margin = pgeom.window_margin.round() as i32;
             let position = (cursor.0 - margin, cursor.1 - margin);
-            if !self.compositor.present(self.hwnd, position, self.cursor_opacity) {
+            if !self.compositor.present(self.hwnd, position, self.active.cursor_opacity) {
                 self.frame_ready = false;
                 self.follow_cursor();
                 return;
@@ -1105,23 +1223,35 @@ impl Overlay {
 
     fn reapply_settings(&mut self) {
         self.last_foreground_check_s = f64::NEG_INFINITY;
+        self.apply_profile();
+        crate::autostart::apply(self.active.auto_start);
+    }
+
+    fn apply_profile(&mut self) {
         let s = {
             let g = self.settings.lock().unwrap_or_else(|e| e.into_inner());
-            g.clone()
+            g.effective_for(&self.active_exe)
         };
+        if s.low_power != self.active.low_power {
+            self.timer.schedule(s.low_power);
+        }
+        if !s.collect_stats && self.active.collect_stats {
+            crate::stats::pause();
+        }
+        if !s.spinner {
+            self.spinner.reset();
+        }
         self.tap.set_enabled(s.tap_sound_enabled);
         self.tap.set_volume(s.tap_sound_volume);
         self.hover.set_enabled(s.hover_sound_enabled);
         self.hover.set_volume(s.hover_sound_volume);
-        crate::autostart::apply(s.auto_start);
-        self.animation_style = s.animation_style;
-        if self.shake_to_locate != s.shake_to_locate || self.locator.effect() != s.locator_effect {
+        if self.active.shake_to_locate != s.shake_to_locate
+            || self.locator.effect() != s.locator_effect
+        {
             self.locator = locator::Locator::new(s.locator_effect);
             self.frame_ready = false;
         }
-        self.shake_to_locate = s.shake_to_locate;
-        if (self.cursor_opacity - s.cursor_opacity).abs() > 0.001 {
-            self.cursor_opacity = s.cursor_opacity;
+        if (self.active.cursor_opacity - s.cursor_opacity).abs() > 0.001 {
             self.frame_ready = false;
         }
         // 光标尺寸变更
@@ -1132,6 +1262,8 @@ impl Overlay {
             self.frame_ready = false;
             self.force_topmost = true;
         }
+        self.active = s;
+        self.sync_follow_timer();
     }
 }
 
@@ -1148,10 +1280,10 @@ fn rand_f() -> f64 {
 }
 
 /// 先读取窗口信息，再短暂锁定设置，避免持锁时向其他窗口发送消息。
-/// 返回是否暂停覆盖层、是否为全屏应用。例外规则只改变前者。
-unsafe fn foreground_policy(hwnd: HWND, settings: &Mutex<Settings>) -> (bool, bool) {
+/// 返回是否暂停覆盖层、是否为全屏应用及配置所用的进程名。例外规则只改变前者。
+unsafe fn foreground_policy(hwnd: HWND, settings: &Mutex<Settings>) -> (bool, bool, String) {
     if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
-        return (false, false);
+        return (false, false, String::new());
     }
     let class_name = window_class_name(hwnd).unwrap_or_default();
     let executable = window_executable_name(hwnd).unwrap_or_default();
@@ -1163,7 +1295,11 @@ unsafe fn foreground_policy(hwnd: HWND, settings: &Mutex<Settings>) -> (bool, bo
     };
     let settings = settings.lock().unwrap_or_else(|e| e.into_inner());
     let suspend = should_suspend_overlay(&settings, &executable, &class_name, &title, fullscreen);
-    (suspend, fullscreen && !is_shell_surface(&class_name, &executable))
+    if is_shell_surface(&class_name, &executable) {
+        (false, false, String::new())
+    } else {
+        (suspend, fullscreen, executable)
+    }
 }
 
 fn is_shell_surface(class_name: &str, executable: &str) -> bool {
@@ -1347,8 +1483,8 @@ mod foreground_rule_tests {
             settings.lock().unwrap().set_app_rule(exe, Some(AppCursorRule::ShowInFullscreen));
             let exception = super::foreground_policy(window, &settings);
             DestroyWindow(window);
-            assert_eq!(normal, (true, true));
-            assert_eq!(exception, (false, true));
+            assert_eq!(normal, (true, true, exe.to_owned()));
+            assert_eq!(exception, (false, true, exe.to_owned()));
         }
     }
 
